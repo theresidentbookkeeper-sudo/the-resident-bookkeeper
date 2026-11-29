@@ -335,12 +335,17 @@ const PLAN_INFO: Record<string, { suits: string; lines: string[] }> = {
   Growth: { suits: "For growing businesses with more sales, bills and staff", lines: ["Up to 400 transactions a month", "Up to 5 bank or card accounts", "Invoices and bills managed", "Payroll records for up to 10 staff", "Monthly review call"] },
   Premium: { suits: "For established businesses with high monthly volume", lines: ["Up to 800 transactions a month", "Up to 10 bank or card accounts", "Stock and cost of sales", "Payroll records for up to 30 staff", "Year-end accounts pack"] },
   Custom: { suits: "For larger and multi-company businesses", lines: ["Over 800 transactions a month", "More than 10 bank or card accounts", "Group and multi-company reconciliations", "A plan built around how you work"] },
+  "Books Lite": { suits: "For micro businesses, freelancers and creators with no stock", lines: ["Up to 100 transactions a month", "Just upload your bank statements", "Income and expenses sorted for you", "Tax-ready records all year"] },
 };
-// Nancy (22 Nov 2026): daily price cards rotate Growth, Premium and Custom.
-const PROMO_ROTATION = ["Growth", "Premium", "Custom"];
+// Nancy (29 Nov 2026): a price card every OTHER day, rotating all plans plus the international prices, so no
+// plan comes back for about 12 days. "INTL" = an Essentials, Growth or Premium card for the UK, US, Canada or Australia.
+const PROMO_ROTATION = ["Growth", "Essentials", "Premium", "Books Lite", "Custom", "INTL"];
+const INTL_PLANS = ["Essentials", "Growth", "Premium"];
 const INTL = ["United Kingdom", "United States", "Canada", "Australia"];
 function priceCard(plan: string, market: string, button = "Get Started") {
-  const custom = plan === "Custom";
+  const custom = plan === "Custom", lite = plan === "Books Lite";
+  if (lite) return { style: "price", market, kicker: "Simple bookkeeping", plan: "Books Lite", suits: PLAN_INFO[plan].suits,
+    price: "₦100,000", per: "/year", lines: PLAN_INFO[plan].lines, note: "For businesses with no stock or fixed assets.", button: "Start Books Lite" };
   return { style: "price", market, kicker: "Monthly bookkeeping", plan: `${plan} Plan`, suits: PLAN_INFO[plan].suits,
     price: custom ? "Custom quote" : PLAN_PRICES[market][plan], per: custom ? "" : "/month", lines: PLAN_INFO[plan].lines,
     note: custom ? "Priced in writing after a free Books Health Check." : "Final price confirmed in writing after a free Books Health Check.", button: custom ? "Get a Quote" : button };
@@ -384,8 +389,10 @@ async function amara(admin: SupabaseClient, owner: string, focus = "") {
     if (onDay.length < 3) { day = d; taken.push(...onDay.map((h: any) => new Date(Date.parse(h.planned_for) + 3600e3).toISOString().slice(11, 16))); }
   }
   if (!day) { const s = "The content plan is full for the next three weeks."; await log(admin, owner, "amara", "daily_post", "skipped", s); return s; }
-  const lastPromo = H.find((h: any) => h.category === "promotional");
-  const promoDue = true; // Nancy rule: a price card every posting day.
+  // Nancy (29 Nov 2026): a price card every other day (none on the day before or after another price card).
+  const { data: promoHist } = await admin.from("trb_approvals").select("payload").eq("kind", "social_post").eq("employee_id", "amara").neq("status", "rejected").not("payload->>price_plan", "is", null).order("created_at", { ascending: false }).limit(20);
+  const dayNoon = Date.parse(day + "T12:00:00+01:00");
+  const promoDue = !(promoHist || []).some((a: any) => a.payload?.planned_for && Math.abs(Date.parse(a.payload.planned_for) - dayNoon) < 1.6 * 864e5);
   const n = Math.max(1, 3 - taken.length);
   let free = ["08:00", "13:00", "19:00"].filter((t) => !taken.includes(t));
   if (promoDue && !taken.includes("16:00")) free = [...free.slice(0, n - 1), "16:00"];
@@ -406,7 +413,7 @@ async function amara(admin: SupabaseClient, owner: string, focus = "") {
       images.push({ mime: dl.data.type || "image/png", data: btoa(bin) });
     }
   }
-  const plan = slots.map((t, i) => ({ time_lagos: t, category: t === "16:00" ? "promotional" : wanted[i] || need[0][0], format: t === "08:00" ? "single_image" : t === "13:00" ? "carousel" : "single_image", visual_role: t === "08:00" ? "photograph" : t === "13:00" ? "educational_carousel" : "price_card", uses_manus_visual: !!images.length && t === "08:00" }));
+  const plan = slots.map((t, i) => ({ time_lagos: t, category: t === "16:00" ? "promotional" : wanted[i] || need[0][0], format: t === "08:00" ? "single_image" : t === "13:00" ? "carousel" : "single_image", visual_role: t === "08:00" ? "photograph" : t === "13:00" ? "educational_carousel" : t === "16:00" ? "price_card" : "text_card", uses_manus_visual: !!images.length && t === "08:00" }));
   // One international post a week; price cards rotate Growth -> Premium -> Custom (Nigerian prices).
   const { data: apHist } = await admin.from("trb_approvals").select("status,payload,created_at").eq("kind", "social_post").eq("employee_id", "amara").neq("status", "rejected").order("created_at", { ascending: false }).limit(60);
   const AH = apHist || [];
@@ -415,9 +422,14 @@ async function amara(admin: SupabaseClient, owner: string, focus = "") {
   const lastIntl = AH.find((a: any) => a.payload?.country);
   const intlCountry = INTL[(INTL.indexOf(lastIntl?.payload?.country) + 1) % INTL.length];
   const international = !intlRecent.length && plan.some((s: any) => s.time_lagos === "13:00");
-  const lastPlan = AH.find((a: any) => a.payload?.price_plan)?.payload?.price_plan;
-  const promoPlan = PROMO_ROTATION[(PROMO_ROTATION.indexOf(lastPlan) + 1) % PROMO_ROTATION.length];
-  for (const s of plan as any[]) { s.market = international && s.time_lagos === "13:00" ? intlCountry : "Nigeria"; if (s.time_lagos === "16:00") s.price_plan = promoPlan; }
+  const priced = AH.filter((a: any) => a.payload?.price_plan);
+  const lastP = priced[0]?.payload;
+  const lastKey = lastP ? (lastP.price_market && lastP.price_market !== "Nigeria" ? "INTL" : lastP.price_plan) : "";
+  const nextKey = PROMO_ROTATION[(PROMO_ROTATION.indexOf(lastKey) + 1) % PROMO_ROTATION.length];
+  const lastIntlP = priced.find((a: any) => a.payload?.price_market && a.payload.price_market !== "Nigeria")?.payload;
+  const promoMarket = nextKey === "INTL" ? INTL[(INTL.indexOf(lastIntlP?.price_market) + 1) % INTL.length] : "Nigeria";
+  const promoPlan = nextKey === "INTL" ? INTL_PLANS[(INTL_PLANS.indexOf(lastIntlP?.price_plan) + 1) % INTL_PLANS.length] : nextKey;
+  for (const s of plan as any[]) { s.market = international && s.time_lagos === "13:00" ? intlCountry : "Nigeria"; if (s.time_lagos === "16:00") { s.price_plan = promoPlan; s.market = promoMarket; } }
   // Once a week the 08:00 post is built from Zara's work (Nancy, 22 Nov 2026): her newest guide, a question she
   // answered on a forum, or her daily research. A waiting Manus visual is kept for the next day.
   const zaraRecent = AH.filter((a: any) => a.payload?.from_zara && Math.abs(dayMs - Date.parse(a.payload?.planned_for || a.created_at)) < 6.5 * 864e5);
@@ -448,13 +460,13 @@ Zara's recent research:\n${opp.map((o: any) => `- ref research:${String(o.headli
   const system = `You are Amara, Social Media & Growth Manager at The Resident Bookkeeper (Instagram @theresidentbookkeeper and Facebook). You write the daily posts Nancy approves and schedules.\n${SOCIAL_RULES}${cfg?.amara_rules ? "\nMORE RULES FROM NANCY:\n" + cfg.amara_rules : ""}`;
   const prompt = `Write the posts for ${day} (Lagos time). Today is ${ymd(lagosNow)}.
 Slots and categories to fill: ${JSON.stringify(plan)}.
-DAILY PUBLISHING FORMAT (follow exactly): 08:00 = one single-image post led by a real professional business photograph; 13:00 = one educational carousel with 3–5 useful slides; 16:00 = one promotional single-image PRICE CARD every day.
+DAILY PUBLISHING FORMAT (follow exactly): 08:00 = one single-image post led by a real professional business photograph; 13:00 = one educational carousel with 3–5 useful slides; 16:00 (every other day) = one promotional single-image PRICE CARD; 19:00 (on days without a price card) = a tip, humour, poll or behind-the-scenes post, never a price post.
 The price card must use only the current approved price list and show the package, inclusions, who it suits, and the price. Keep tax filing separate/additional if mentioned.
 Keep one consistent TRB frame: generous warm cream/ivory background, deep charcoal text, strategic deep-red emphasis/CTA, approved TRB logo in the same position, serif headline + clean sans-serif body, generous whitespace, and no deep forest green or gold.
 The 08:00 visual_brief must specify the photo subject/composition; the 13:00 visual_brief must specify each carousel slide; the 16:00 visual_brief must specify the price-card layout and exact approved price. If no actual photo asset is attached, state that a photo asset is still required; do not pretend a visual file has been created.
 ${zaraBrief ? zaraBrief : images.length ? "The attached image is the approved photo/visual Nancy supplied for the 08:00 slot. Use it as the exact visual reference; do not invent a different frame." : "No uploaded photo is waiting. Write the photo direction and card copy as visual briefs only; do not claim to have generated image files."}
 ${international ? `This week's ONE international post is the 13:00 post: write it for small businesses in ${intlCountry} (local currency and examples, no naira, no POS). Every other post is for Nigeria.` : "All posts today are for Nigeria (this week's international post is already planned)."}
-The 16:00 price post is for the ${promoPlan} plan in Nigeria: ${promoPlan === "Custom" ? "a custom quote for businesses with over 800 transactions a month AND more than 10 bank or card accounts; no fixed price" : `${PLAN_PRICES.Nigeria[promoPlan]} a month`}. Include: ${PLAN_INFO[promoPlan].lines.join("; ")}. Who it suits: ${PLAN_INFO[promoPlan].suits}. Say the final price is confirmed in writing after a free Books Health Check. The price card picture is made by the system, so leave its "card" empty.
+${slots.includes("16:00") ? `The 16:00 price post is for the ${promoPlan}${promoPlan === "Books Lite" ? "" : " plan"} ${promoMarket === "Nigeria" ? "in Nigeria" : `for small businesses in ${promoMarket} (local currency and examples, no naira, no POS)`}: ${promoPlan === "Custom" ? "a custom quote for businesses with over 800 transactions a month AND more than 10 bank or card accounts; no fixed price" : promoPlan === "Books Lite" ? "₦100,000 a year (up to 100 transactions a month; for micro businesses, freelancers and creators with no stock or fixed assets; they upload bank statements and we do the rest)" : `${PLAN_PRICES[promoMarket][promoPlan]} a month`}. Include: ${PLAN_INFO[promoPlan].lines.join("; ")}. Who it suits: ${PLAN_INFO[promoPlan].suits}.${promoPlan === "Books Lite" ? "" : " Say the final price is confirmed in writing after a free Books Health Check."} The price card picture is made by the system, so leave its "card" empty.` : "There is NO price post today: do not mention prices or plans."}
 The ONLY phone and WhatsApp number is +234 802 600 0078, in every market.
 ${focus ? `Instruction from Nancy: ${focus}\n` : ""}DO NOT REPEAT these recent and planned posts (hooks and topics), and do not reuse their angle:
 ${H.slice(0, 80).map((h: any) => `- [${h.category}] ${h.hook}${h.topic ? " / " + h.topic : ""}`).join("\n")}
@@ -478,7 +490,7 @@ Reply with ONE fenced json block exactly in this shape, one entry per slot in th
     p.caption_instagram = ensureCall(p.caption_instagram, false); p.caption_facebook = ensureCall(p.caption_facebook, true);
     p.market = (slot as any).market === "Nigeria" ? "Nigeria" : "International";
     if ((slot as any).market !== "Nigeria") p.country = (slot as any).market;
-    if ((slot as any).price_plan) { p.price_plan = (slot as any).price_plan; p.card = priceCard(p.price_plan, "Nigeria"); }
+    if ((slot as any).price_plan) { p.price_plan = (slot as any).price_plan; p.price_market = (slot as any).market; p.card = priceCard(p.price_plan, p.price_market); }
     else if (p.card && typeof p.card === "object") p.card = JSON.parse(fixPhones(JSON.stringify(p.card)));
     // Hashtags always on their own line at the end.
     const tidy = (t: string) => String(t).replace(/\s*((?:#[\p{L}\p{N}_]+[ \t]*)+)\s*$/u, "\n\n$1").trim();
