@@ -17,6 +17,7 @@ const NANCY = {
   image: `${SITE}/assets/nancy-bello.jpg`, url: `${SITE}/about`,
   description: "Accountant and bookkeeper with more than 15 years of experience keeping books for consulting, mining, construction, manufacturing and e-commerce businesses.",
   alumniOf: { "@type": "CollegeOrUniversity", name: "University of Abuja" },
+  hasCredential: { "@type": "EducationalOccupationalCredential", name: "QuickBooks Online Certified ProAdvisor", credentialCategory: "certification", recognizedBy: { "@type": "Organization", name: "Intuit" }, dateCreated: "2026-11-29" },
   sameAs: ["https://www.linkedin.com/in/nancy-bello-a18125378"],
 };
 const isNancy = (g) => String(g.author || "").toLowerCase() === "nancy bello";
@@ -69,8 +70,8 @@ function guidePage(tpl, g, others) {
     ? `<img src="/assets/nancy-bello.jpg" alt="Nancy Bello" width="52" height="52"><div><b>By Nancy Bello</b>Founder, The Resident Bookkeeper · Updated <time datetime="${day(g.updated_at)}">${nice(g.updated_at)}</time></div>`
     : `<img src="/assets/trb-apple-touch-icon.png" alt="" width="52" height="52"><div><b>By The Resident Bookkeeper team</b>Updated <time datetime="${day(g.updated_at)}">${nice(g.updated_at)}</time></div>`;
   const authorBox = nancy
-    ? `<div class="author"><img src="/assets/nancy-bello.jpg" alt="Nancy Bello" width="84" height="84" loading="lazy"><div><b>About the author</b><p>Nancy Bello is the founder of The Resident Bookkeeper. She has more than 15 years of accounting, finance and bookkeeping experience with consulting, mining, construction, manufacturing and e-commerce businesses, including multi-company books, bank reconciliations, payroll and tax support.</p></div></div>`
-    : `<div class="author"><img src="/assets/trb-apple-touch-icon.png" alt="" width="84" height="84" loading="lazy"><div><b>About The Resident Bookkeeper</b><p>The Resident Bookkeeper is a remote bookkeeping company in Abuja, Nigeria, led by Nancy Bello, an accountant with more than 15 years of experience. We keep the books for small and growing businesses in Nigeria and around the world.</p></div></div>`;
+    ? `<div class="author"><img src="/assets/nancy-bello.jpg" alt="Nancy Bello" width="84" height="84" loading="lazy"><div><b>About the author</b><p>Nancy Bello is the founder of The Resident Bookkeeper. She has more than 15 years of accounting, finance and bookkeeping experience with consulting, mining, construction, manufacturing and e-commerce businesses, including multi-company books, bank reconciliations, payroll and tax support. She is a Certified QuickBooks Online ProAdvisor.</p></div></div>`
+    : `<div class="author"><img src="/assets/trb-apple-touch-icon.png" alt="" width="84" height="84" loading="lazy"><div><b>About The Resident Bookkeeper</b><p>The Resident Bookkeeper is a remote bookkeeping company in Abuja, Nigeria, led by Nancy Bello, an accountant with more than 15 years of experience and a Certified QuickBooks Online ProAdvisor. We keep the books for small and growing businesses in Nigeria and around the world.</p></div></div>`;
   const src = sources.length ? `<h2>Sources</h2><ul class="ticks">${sources.map((s) => `<li><a href="${esc(s.url)}" rel="noopener nofollow">${esc(s.title || s.url)}</a></li>`).join("")}</ul>` : "";
   const related = others.filter((o) => o.slug !== g.slug).slice(0, 5).map((o) => `<a href="/guides/${esc(o.slug)}">${esc(o.title)}</a>`).join("");
   const body = `<section class="gd-hero"><div class="wrap"><p class="crumb"><a href="/">Home</a> / <a href="/guides">Guides</a></p>
