@@ -5,11 +5,12 @@
 import "jsr:@supabase/functions-js/edge-runtime.d.ts";
 import { createClient, SupabaseClient } from "npm:@supabase/supabase-js@2";
 import * as XLSX from "npm:xlsx@0.18.5";
+import * as pdfjsLib from "npm:pdfjs-dist@4.10.38/legacy/build/pdf.mjs";
 import { PDFDocument, StandardFonts, rgb, PDFFont, PDFPage } from "npm:pdf-lib@1.17.1";
 
 const SITE = "https://residentbookkeeper.com";
 const BUCKET = "books-lite";
-const MODEL = "claude-sonnet-4-5";
+const MODEL = Deno.env.get("NORA_MODEL") || "claude-sonnet-4-5";
 const AUTO_OK = 95;        // HIGH_CONFIDENCE_AUTO
 const REVIEW_BELOW = 70;   // UNKNOWN_BLOCK
 const TOLERANCE = 0.01;    // RECON_BALANCE
@@ -26,9 +27,11 @@ type Tx = { date: string; description: string; reference?: string; debit: number
 type Extracted = { bank_name?: string; account_name?: string; account_last4?: string; currency?: string; period_start?: string; period_end?: string; opening_balance?: number | null; closing_balance?: number | null; transactions: Tx[]; notes?: string };
 
 // ---------- Claude ----------
+// Claude is used only when Nora has her own key (NORA_ANTHROPIC_API_KEY). Without it she stays rules-only.
+const noraKey = () => Deno.env.get("NORA_ANTHROPIC_API_KEY") || "";
 async function claudeTool(system: string, content: unknown[], tool: { name: string; description: string; input_schema: unknown }, maxTokens = 12000) {
-  const key = Deno.env.get("ANTHROPIC_API_KEY");
-  if (!key) throw new Error("ANTHROPIC_API_KEY is not set in Edge Function secrets.");
+  const key = noraKey();
+  if (!key) throw new Error("NORA_ANTHROPIC_API_KEY is not set in Edge Function secrets.");
   const res = await fetch("https://api.anthropic.com/v1/messages", {
     method: "POST",
     headers: { "Content-Type": "application/json", "x-api-key": key, "anthropic-version": "2023-06-01" },
@@ -40,10 +43,83 @@ async function claudeTool(system: string, content: unknown[], tool: { name: stri
   if (!use) throw new Error("AI did not return a structured answer.");
   return use.input;
 }
-
 const b64 = (buf: Uint8Array) => { let s = ""; for (let i = 0; i < buf.length; i += 0x8000) s += String.fromCharCode(...buf.subarray(i, i + 0x8000)); return btoa(s); };
 
-async function extractStatement(file: Uint8Array, fileName: string, currency: string): Promise<Extracted> {
+function dateISO(v:unknown):string|null{
+ const raw=String(v??"").trim(); if(!raw)return null;
+ let m=raw.match(/^(\d{1,2})[\/.-](\d{1,2})[\/.-](\d{2,4})$/);
+ if(m){let yy=m[3];if(yy.length===2)yy=(Number(yy)>69?"19":"20")+yy;return yy+"-"+m[2].padStart(2,"0")+"-"+m[1].padStart(2,"0");}
+ m=raw.match(/^(\d{4})-(\d{1,2})-(\d{1,2})$/);if(m)return m[1]+"-"+m[2].padStart(2,"0")+"-"+m[3].padStart(2,"0");
+ const d=new Date(raw);return isNaN(d.getTime())?null:d.toISOString().slice(0,10);
+}
+function money(v:unknown):number{
+ if(typeof v==="number")return r2(v);
+ let t=String(v??"").trim();if(!t||t==="-"||t==="—")return 0;
+ const neg=/^\(.*\)$/.test(t)||t.startsWith("-");
+ t=t.replace(/[(),\s₦$£€]/g,"").replace(/,/g,"").replace(/[^0-9.]/g,"");
+ const n=Number(t);return Number.isFinite(n)?r2(neg?-Math.abs(n):Math.abs(n)):0;
+}
+function headerKey(v:unknown){return String(v??"").toLowerCase().replace(/[^a-z0-9]/g,"");}
+function gridToExtract(grid:unknown[][],currency:string):Extracted{
+ const out:Extracted={currency,transactions:[]};let hi=-1,ix:any={};
+ for(let i=0;i<Math.min(grid.length,15);i++){
+  const h=(grid[i]||[]).map(headerKey);
+  const date=h.findIndex(v=>["date","transactiondate","valuedate","postingdate"].includes(v));
+  const desc=h.findIndex(v=>["description","narration","details","particulars","remarks","transactiondetails"].includes(v));
+  if(date>=0&&desc>=0){hi=i;ix={date,desc,debit:h.findIndex(v=>["debit","withdrawal","withdrawals","moneyout"].includes(v)),credit:h.findIndex(v=>["credit","deposit","deposits","moneyin"].includes(v)),amount:h.findIndex(v=>["amount","transactionamount"].includes(v)),balance:h.findIndex(v=>["balance","runningbalance"].includes(v)),ref:h.findIndex(v=>["reference","ref","transactionid"].includes(v))};break;}
+ }
+ if(hi<0){hi=-1;ix={date:0,desc:1,debit:2,credit:3,balance:4,amount:-1,ref:-1};}
+ for(const row of grid.slice(hi+1)){
+  const date=dateISO(row[ix.date]),description=String(row[ix.desc]??"").trim();if(!date||!description)continue;
+  let debit=ix.debit>=0?money(row[ix.debit]):0,credit=ix.credit>=0?money(row[ix.credit]):0;
+  if(ix.amount>=0&&ix.debit<0&&ix.credit<0){const v=money(row[ix.amount]);if(v<0)debit=-v;else credit=v;}
+  if(debit<0){credit=-debit;debit=0;}if(credit<0){debit=-credit;credit=0;}
+  const balance=ix.balance>=0&&String(row[ix.balance]??"").trim()?money(row[ix.balance]):null;
+  if((debit>0||credit>0)&&!(debit>0&&credit>0))out.transactions.push({date,description,reference:ix.ref>=0?String(row[ix.ref]??""):undefined,debit,credit,balance});
+ }
+ return out;
+}
+async function pdfLines(file:Uint8Array):Promise<string[]>{
+ const task=(pdfjsLib as any).getDocument({data:file,useSystemFonts:true,disableFontFace:true,isEvalSupported:false});
+ const pdf=await task.promise, lines:string[]=[];
+ for(let p=1;p<=pdf.numPages;p++){
+  const page=await pdf.getPage(p),content=await page.getTextContent();
+  const rows:{y:number;items:{x:number;t:string}[]}[]=[];
+  for(const it of content.items as any[]){if(!it.str?.trim())continue;const x=Number(it.transform?.[4]||0),y=Number(it.transform?.[5]||0);let row=rows.find(r=>Math.abs(r.y-y)<2.5);if(!row){row={y,items:[]};rows.push(row);}row.items.push({x,t:it.str});}
+  rows.sort((a,b)=>b.y-a.y);for(const row of rows)lines.push(row.items.sort((a,b)=>a.x-b.x).map(i=>i.t).join(" ").replace(/\s+/g," ").trim());
+ }
+ await pdf.destroy();return lines.filter(Boolean);
+}
+function pdfLinesToExtract(lines:string[],currency:string):Extracted{
+ const out:Extracted={currency,transactions:[]};
+ const joined=lines.join("\n");
+ const op=joined.match(/(?:opening|brought forward|balance b\/f)[^\d-]*([-()]?[\d,]+\.\d{2}\)?)/i);
+ const cl=joined.match(/(?:closing|carried forward|balance c\/f)[^\d-]*([-()]?[\d,]+\.\d{2}\)?)/i);
+ if(op)out.opening_balance=money(op[1]);if(cl)out.closing_balance=money(cl[1]);
+ const rx=/^(\d{1,2}[\/.-]\d{1,2}[\/.-]\d{2,4}|\d{4}-\d{2}-\d{2})\s+(.+)$/;
+ for(const line of lines){
+  const m=line.match(rx);if(!m)continue;const date=dateISO(m[1]);if(!date)continue;
+  const tail=m[2],matches=[...tail.matchAll(/-?\(?\d[\d,]*\.\d{2}\)?/g)];if(!matches.length)continue;
+  const last=matches[matches.length-1],description=tail.slice(0,last.index).trim();if(!description)continue;
+  const vals=matches.map(v=>money(v[0]));let debit=0,credit=0,balance:number|null=null;
+  if(vals.length>=3){debit=Math.abs(vals[vals.length-3]);credit=Math.abs(vals[vals.length-2]);balance=vals[vals.length-1];}
+  else{
+   const amount=Math.abs(vals[0]);balance=vals.length===2?vals[1]:null;
+   if(/credit|deposit|paid in|transfer in|received/i.test(description))credit=amount;
+   else if(/debit|withdraw|paid out|transfer out|fee|charge|purchase|pos|atm/i.test(description))debit=amount;
+   else continue;
+  }
+  if((debit>0||credit>0)&&!(debit>0&&credit>0))out.transactions.push({date,description,debit,credit,balance});
+ }
+ if(!out.transactions.length)out.notes="PDF text was converted to a workbook, but transaction rows were not confidently recognised. The PDF may be scanned or use an unsupported bank layout.";
+ return out;
+}
+function balancesChain(ex:Extracted):boolean{
+ const t=ex.transactions.filter(x=>x.balance!=null);if(t.length<2)return true;
+ let bad=0;for(let i=1;i<t.length;i++){const exp=r2(Number(t[i-1].balance)+t[i].credit-t[i].debit);if(Math.abs(exp-Number(t[i].balance))>TOLERANCE)bad++;}
+ return bad<=Math.max(1,Math.floor(t.length*0.02));
+}
+async function extractWithClaude(file: Uint8Array, fileName: string, currency: string): Promise<Extracted> {
   const ext = (fileName.split(".").pop() || "").toLowerCase();
   let part: unknown;
   if (ext === "pdf") part = { type: "document", source: { type: "base64", media_type: "application/pdf", data: b64(file) } };
@@ -91,6 +167,44 @@ dates as YYYY-MM-DD (Nigerian statements are usually day-first). Default currenc
   return out;
 }
 
+async function extractStatement(file:Uint8Array,fileName:string,currency:string,admin?:SupabaseClient,up?:any):Promise<Extracted>{
+ const ext=(fileName.split(".").pop()||"").toLowerCase();
+ if(["xlsx","xls","csv"].includes(ext)){
+  const wb=XLSX.read(file,{type:"array",cellDates:true,raw:false}),all:Extracted={currency,transactions:[]};
+  for(const n of wb.SheetNames){const rows=XLSX.utils.sheet_to_json(wb.Sheets[n],{header:1,raw:false,defval:""}) as unknown[][];const ex=gridToExtract(rows,currency);all.transactions.push(...ex.transactions);}
+  if(ext==="csv"&&all.transactions.length===0){const rows=new TextDecoder().decode(file).split(/\r?\n/).map(l=>l.split(/,|\t|;/));return gridToExtract(rows,currency);}
+  return all;
+ }
+ if(["png","jpg","jpeg","webp"].includes(ext)){
+  if(!noraKey())throw new Error("Photos of statements need Nora's AI key. Please upload the PDF, CSV or Excel statement instead.");
+  return await extractWithClaude(file,fileName,currency);
+ }
+ if(ext==="pdf"){
+  let lines:string[]=[];try{lines=await pdfLines(file);}catch(_){lines=[];}
+  let ex=pdfLinesToExtract(lines,currency);
+  // Scanned or unusual PDFs: if the text reader finds nothing, or the running balances do not add up, let Claude read the statement.
+  if(noraKey()&&(ex.transactions.length===0||!balancesChain(ex))){
+   try{const ai=await extractWithClaude(file,fileName,currency);if(ai.transactions.length){ex={...ai,notes:((ai.notes||"")+" Read by Nora's AI because the text reader could not read this PDF cleanly.").trim()};}}catch(e){ex.notes=((ex.notes||"")+" AI reading failed: "+(e instanceof Error?e.message:"error")).trim();}
+  }
+  // Preserve every extracted PDF text line in an Excel workbook, alongside parsed transactions.
+  const wb=XLSX.utils.book_new();
+  const txRows=[["Date","Description","Reference","Debit","Credit","Balance"],...ex.transactions.map(t=>[t.date,t.description,t.reference||"",t.debit,t.credit,t.balance??""])];
+  XLSX.utils.book_append_sheet(wb,XLSX.utils.aoa_to_sheet(txRows),"Transactions");
+  XLSX.utils.book_append_sheet(wb,XLSX.utils.aoa_to_sheet([["Page text / extracted line"],...lines.map(l=>[l])]),"PDF Text");
+  const bytes=XLSX.write(wb,{type:"array",bookType:"xlsx"});
+  if(admin&&up){
+   const base=String(up.storage_path).replace(/\.pdf$/i,"");
+   const convertedPath=base+".converted.xlsx";
+   const put=await admin.storage.from(BUCKET).upload(convertedPath,new Uint8Array(bytes),{upsert:true,contentType:"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"});
+   if(put.error)throw new Error("PDF was extracted but the converted Excel workbook could not be uploaded: "+put.error.message);
+   await admin.from("books_lite_statement_uploads").update({nora_notes:"PDF automatically converted and uploaded as "+convertedPath+(ex.notes?" — "+ex.notes:"")}).eq("id",up.id);
+  }
+  return ex;
+ }
+ if(ext==="txt"){const rows=new TextDecoder().decode(file).split(/\r?\n/).map(l=>l.split(/\t|,|;/));return gridToExtract(rows,currency);}
+ throw new Error("Unsupported file type. Nora supports PDF, CSV, XLS and XLSX"+(noraKey()?", and photos (JPG/PNG).":"."));
+}
+
 // ---------- Categorisation ----------
 const TYPE_BY_CODE = (code: string, isCredit: boolean): string => {
   if (code === "6100") return "bank_charge";
@@ -115,7 +229,28 @@ function ruleMatch(desc: string, rules: any[]) {
   return null;
 }
 
-async function categoriseWithAI(items: { i: number; description: string; reference?: string; debit: number; credit: number }[], coa: any[], business: any) {
+async function categoriseByRules(items:{i:number;description:string;reference?:string;debit:number;credit:number}[],coa:any[],business:any){
+ const valid=new Set(coa.map((a:any)=>String(a.code)));
+ const choose=(terms:string[],codes:string[],fallback:string)=>{const a=coa.find((x:any)=>codes.includes(String(x.code))&&terms.some(t=>String(x.name).toLowerCase().includes(t)));return a?String(a.code):(valid.has(fallback)?fallback:"");};
+ return items.map(item=>{
+  const d=" "+String(item.description||"").toLowerCase()+" "+String(item.reference||"").toLowerCase()+" ";
+  let code="",confidence=0,reason="No deterministic rule matched; transaction left for review.";
+  const set=(c:string,n:number,r:string)=>{if(c&&valid.has(c)){code=c;confidence=n;reason=r;}};
+  if(/\b(bank charge|sms alert|commission|maintenance fee|account fee|stamp duty)\b/.test(d))set("6100",97,"Bank fee description.");
+  else if(/\b(owner contribution|capital introduced|personal funds|funds introduced)\b/.test(d))set("3000",97,"Owner capital description.");
+  else if(/\b(owner draw|drawings|personal withdrawal)\b/.test(d))set("3100",97,"Owner drawings description.");
+  else if(/\b(internal transfer|own account transfer|transfer between own)\b/.test(d))set("1000",97,"Own-account transfer description.");
+  else if(/\b(salary|payroll|wages|staff pay)\b/.test(d)&&item.debit>0)set(choose(["salary","wage","payroll"],["7000","7100","7200"],"7300"),85,"Payroll keyword.");
+  else if(/\b(rent|lease)\b/.test(d)&&item.debit>0)set(choose(["rent"],["7200","7300"],"7300"),85,"Rent keyword.");
+  else if(/\b(fuel|diesel|petrol)\b/.test(d)&&item.debit>0)set(choose(["fuel","transport"],["7100","7300"],"7300"),82,"Fuel/transport keyword.");
+  else if(/\b(internet|airtime|data subscription|telecom)\b/.test(d)&&item.debit>0)set(choose(["communication","internet","telephone"],["7300"],"7300"),80,"Telecom keyword.");
+  else if(/\b(customer payment|sales|pos settlement|merchant settlement|invoice payment)\b/.test(d)&&item.credit>0)set("4000",90,"Customer receipt wording.");
+  else if(item.credit>0&&/\b(interest|dividend|refund)\b/.test(d))set("4100",85,"Other income wording.");
+  return {i:item.i,code,confidence,reason};
+ });
+}
+
+async function categoriseWithClaude(items: { i: number; description: string; reference?: string; debit: number; credit: number }[], coa: any[], business: any) {
   if (!items.length) return [];
   const tool = {
     name: "categorise",
@@ -142,6 +277,18 @@ use 95+ only when the description makes it clear; 70-94 when likely; below 70 wh
   const out = await claudeTool(system, [{ type: "text", text: JSON.stringify(items) }], tool, 8000) as any;
   const valid = new Set(coa.map((a) => a.code));
   return (out.results || []).filter((r: any) => valid.has(String(r.code)));
+}
+
+async function categoriseWithAI(items:{i:number;description:string;reference?:string;debit:number;credit:number}[],coa:any[],business:any){
+ const ruled=await categoriseByRules(items,coa,business);
+ if(!noraKey())return ruled;
+ const weak=ruled.filter(r=>!r.code||r.confidence<85).map(r=>r.i);
+ if(!weak.length)return ruled;
+ try{
+  const ai=await categoriseWithClaude(items.filter(x=>weak.includes(x.i)),coa,business);
+  const byI=new Map(ai.map((r:any)=>[r.i,r]));
+  return ruled.map(r=>{const a:any=byI.get(r.i);if(!a)return r;const conf=Math.max(0,Math.min(100,Number(a.confidence)||0));return (!r.code||conf>=r.confidence)?{i:r.i,code:String(a.code),confidence:conf,reason:"Nora (AI): "+String(a.reason||"")}:r;});
+ }catch(_){return ruled;}
 }
 
 // ---------- Report building ----------
@@ -338,7 +485,7 @@ async function processUpload(admin: SupabaseClient, uploadId: string) {
     // 1. Read
     const dl = await admin.storage.from(BUCKET).download(up.storage_path);
     if (dl.error || !dl.data) throw new Error("Could not open the uploaded file.");
-    const ex = await extractStatement(new Uint8Array(await dl.data.arrayBuffer()), up.file_name, business.currency_code || "NGN");
+    const ex = await extractStatement(new Uint8Array(await dl.data.arrayBuffer()), up.file_name, business.currency_code || "NGN", admin, up);
     if (!ex.transactions.length) throw new Error("No transactions could be read from this statement." + (ex.notes ? " " + ex.notes : ""));
     await setUp({ status: "processing" });
 
@@ -448,58 +595,54 @@ async function processUpload(admin: SupabaseClient, uploadId: string) {
   }
 }
 
-async function runInstruction(admin: SupabaseClient, instructionId: string) {
-  const { data: ins } = await admin.from("books_lite_instructions").select("*").eq("id", instructionId).single();
-  const { data: business } = await admin.from("books_lite_businesses").select("*").eq("id", ins.business_id).single();
-  await admin.from("books_lite_instructions").update({ status: "working" }).eq("id", instructionId);
-  try {
-    const [{ data: coa }, { data: txs }, { data: reports }, { data: open }] = await Promise.all([
-      admin.from("books_lite_chart_of_accounts").select("code,name").eq("is_active", true).order("sort_order"),
-      admin.from("books_lite_transactions").select("id,transaction_date,description,reference,debit,credit,category_code,categorisation_status").eq("business_id", business.id).order("transaction_date", { ascending: false }).limit(300),
-      admin.from("books_lite_reports").select("id,period_start,period_end,status").eq("business_id", business.id).order("period_start", { ascending: false }).limit(12),
-      admin.from("books_lite_review_items").select("id,title,transaction_id,severity").eq("business_id", business.id).eq("status", "open").limit(100),
-    ]);
-    const tool = {
-      name: "apply_instruction", description: "Turn the team's instruction into specific changes.",
-      input_schema: {
-        type: "object", required: ["reply", "changes", "resolve_review_ids", "release_report_ids"],
-        properties: {
-          reply: { type: "string", description: "Short plain-English summary of what you did, or why you could not." },
-          changes: { type: "array", items: { type: "object", required: ["transaction_id", "category_code"], properties: { transaction_id: { type: "string" }, category_code: { type: "string" }, exclude: { type: "boolean", description: "true to mark the transaction rejected (e.g. a duplicate)" } } } },
-          resolve_review_ids: { type: "array", items: { type: "string" } },
-          release_report_ids: { type: "array", items: { type: "string" }, description: "Only if the instruction says to release/send the report to the client." },
-        },
-      },
-    };
-    const system = `You are Nora, AI bookkeeper at The Resident Bookkeeper. A TRB team member has given you an instruction about the Books Lite client "${business.business_name}".
-Only act within the instruction. Use exact transaction ids and review ids from the data. Account codes must come from the chart of accounts.
-Chart of accounts: ${(coa || []).map((a: any) => `${a.code} ${a.name}`).join("; ")}`;
-    const out = await claudeTool(system, [{ type: "text", text: JSON.stringify({ instruction: ins.instruction, transactions: txs, reports, open_review_items: open }) }], tool, 6000) as any;
-    const valid = new Set((coa || []).map((a: any) => a.code)), txIds = new Set((txs || []).map((t: any) => t.id));
-    const touched: string[] = [];
-    for (const c of out.changes || []) {
-      if (!txIds.has(c.transaction_id) || (!c.exclude && !valid.has(String(c.category_code)))) continue;
-      const t = (txs || []).find((x: any) => x.id === c.transaction_id);
-      await admin.from("books_lite_transactions").update(c.exclude ? { categorisation_status: "rejected" } : { category_code: String(c.category_code), transaction_type: TYPE_BY_CODE(String(c.category_code), Number(t.credit) > 0), categorisation_status: "customer_confirmed", category_confidence: 100 }).eq("id", c.transaction_id);
-      await admin.from("books_lite_review_items").update({ status: "resolved", resolved_at: new Date().toISOString() }).eq("transaction_id", c.transaction_id).eq("status", "open");
-      touched.push(t.transaction_date);
-    }
-    if ((out.resolve_review_ids || []).length) await admin.from("books_lite_review_items").update({ status: "resolved", resolved_at: new Date().toISOString() }).in("id", out.resolve_review_ids).eq("business_id", business.id);
-    // Rebuild every report period that changed
-    const notes: string[] = [];
-    for (const r of reports || []) {
-      if (touched.some((d) => d >= r.period_start && d <= r.period_end)) { await rebuildReport(admin, business, r.period_start, r.period_end, null); notes.push(`Rebuilt ${monthLabel(r.period_start)} report.`); }
-    }
-    for (const id of out.release_report_ids || []) {
-      const r = (reports || []).find((x: any) => x.id === id);
-      if (r) notes.push(await releaseReport(admin, business, id, monthLabel(r.period_start)));
-    }
-    const reply = `${out.reply} ${notes.join(" ")}`.trim();
-    await admin.from("books_lite_instructions").update({ status: "done", response: reply, completed_at: new Date().toISOString() }).eq("id", instructionId);
-    await audit(admin, business.id, "instruction_done", "instruction", instructionId, out, ins.instruction);
-  } catch (e) {
-    await admin.from("books_lite_instructions").update({ status: "failed", response: e instanceof Error ? e.message : "Failed", completed_at: new Date().toISOString() }).eq("id", instructionId);
+async function runInstruction(admin:SupabaseClient,instructionId:string){
+ const {data:ins}=await admin.from("books_lite_instructions").select("*").eq("id",instructionId).single();
+ if(!ins)return;
+ const {data:business}=await admin.from("books_lite_businesses").select("*").eq("id",ins.business_id).single();
+ await admin.from("books_lite_instructions").update({status:"working"}).eq("id",instructionId);
+ try{
+  const [{data:coa},{data:txs},{data:reports},{data:open},{data:uploads}]=await Promise.all([
+   admin.from("books_lite_chart_of_accounts").select("code,name").eq("is_active",true).order("sort_order"),
+   admin.from("books_lite_transactions").select("id,transaction_date,description,reference,debit,credit,category_code,categorisation_status").eq("business_id",business.id).order("transaction_date",{ascending:false}).limit(300),
+   admin.from("books_lite_reports").select("id,period_start,period_end,status").eq("business_id",business.id).order("period_start",{ascending:false}).limit(12),
+   admin.from("books_lite_review_items").select("id,title,transaction_id,severity,status").eq("business_id",business.id).eq("status","open").limit(100),
+   admin.from("books_lite_statement_uploads").select("id,file_name,status,period_start,period_end,transaction_count,error_message,nora_notes").eq("business_id",business.id).order("uploaded_at",{ascending:false}).limit(20)
+  ]);
+  const instruction=String(ins.instruction||""),lower=instruction.toLowerCase(),actionText=lower.replace(/\bdo not\b[\s\S]*$/,"");
+  const valid=new Set((coa||[]).map((x:any)=>String(x.code)));
+  const txList=txs||[],reportList=reports||[],reviewList=open||[];
+  let reply="",changes:any[]=[];
+  if(/\b(inspect|check|review|explain|report|status|why|verify|summari[sz]e)\b/.test(actionText)&&!/\b(change|categorise|categorize|reclassify|release|send|delete|exclude|resolve)\b/.test(actionText)){
+   const recent=(uploads||[]).slice(0,5).map((u:any)=>u.file_name+": "+u.status+"; "+(u.transaction_count||0)+" transactions"+(u.error_message?"; "+u.error_message:"")+(u.nora_notes?"; "+u.nora_notes:"")).join(" | ");
+   reply="Read-only inspection for "+business.business_name+": "+txList.length+" recent transactions are available in the current 300-row window; "+reviewList.length+" open review items; "+reportList.length+" reports. Recent statements: "+(recent||"none found")+". No financial records were changed.";
+  }else{
+   const idMatches=[...instruction.matchAll(/[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}/gi)].map(m=>m[0]);
+   const codeMatches=[...instruction.matchAll(/\b(?:account\s*)?(?:code\s*)?(\d{3,6})\b/gi)].map(m=>m[1]).filter(c=>valid.has(c));
+   if(/\b(categorise|categorize|reclassify|change category|change account)\b/.test(lower)&&idMatches.length===1&&codeMatches.length===1){
+    const t=txList.find((x:any)=>x.id===idMatches[0]),code=codeMatches[0];
+    if(!t)throw new Error("The specified transaction ID was not found in this business.");
+    await admin.from("books_lite_transactions").update({category_code:code,transaction_type:TYPE_BY_CODE(code,Number(t.credit)>0),categorisation_status:"customer_confirmed",category_confidence:100}).eq("id",t.id);
+    await admin.from("books_lite_review_items").update({status:"resolved",resolved_at:new Date().toISOString()}).eq("transaction_id",t.id).eq("status","open");
+    for(const report of reportList){if(t.transaction_date>=report.period_start&&t.transaction_date<=report.period_end)await rebuildReport(admin,business,report.period_start,report.period_end,null);}
+    changes.push({transaction_id:t.id,category_code:code});
+    reply="Updated "+t.description+" ("+t.transaction_date+") to account "+code+". Matching open review items were resolved and affected reports rebuilt.";
+   }else if(/\b(release|send)\b/.test(lower)&&/\breport\b/.test(lower)&&idMatches.length===1){
+    const report=reportList.find((x:any)=>x.id===idMatches[0]);if(!report)throw new Error("The specified report ID was not found.");
+    reply=await releaseReport(admin,business,report.id,monthLabel(report.period_start));
+   }else if(/\b(resolve|close)\b/.test(lower)&&/\breview\b/.test(lower)&&idMatches.length>0){
+    const ids=idMatches.filter(id=>reviewList.some((x:any)=>x.id===id));
+    if(ids.length!==idMatches.length)throw new Error("One or more specified review item IDs were not found or are not open.");
+    await admin.from("books_lite_review_items").update({status:"resolved",resolved_at:new Date().toISOString()}).in("id",ids).eq("business_id",business.id);
+    reply="Resolved "+ids.length+" explicitly identified review item(s).";
+   }else{
+    throw new Error("I can complete read-only inspections automatically. For a financial change, specify the exact transaction or review-item ID and the chart-of-accounts code. Report release also requires the exact report ID. No records were changed.");
+   }
   }
+  await admin.from("books_lite_instructions").update({status:"done",response:reply,completed_at:new Date().toISOString()}).eq("id",instructionId);
+  await audit(admin,business.id,"instruction_done","instruction",instructionId,{reply,changes},instruction);
+ }catch(e){
+  await admin.from("books_lite_instructions").update({status:"failed",response:e instanceof Error?e.message:"Failed",completed_at:new Date().toISOString()}).eq("id",instructionId);
+ }
 }
 
 // ---------- HTTP ----------
