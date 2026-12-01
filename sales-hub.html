@@ -13,7 +13,7 @@
 <section id="followups"><div class="panel"><h2>Follow-up queue</h2><p class="small">WhatsApp is the preferred conversation channel. The Free Books Health Check is optional. Review prior conversations, consent, opt-outs and existing follow-ups before re-engaging anyone. Do not treat a delivered message as an engaged lead.</p><div id="followupTable"></div></div></section>
 <section><div class="panel"><h2>Connection to your existing platform</h2><div class="grid"><div class="stat"><b>Leads</b><span>Capture, source, service and stage.</span></div><div class="stat"><b>Customers</b><span>Qualified leads are ready for customer conversion.</span></div><div class="stat"><b>Sales</b><span>Package, scope, quote and deal status.</span></div><div class="stat"><b>Finance + Nani</b><span>Won-deal context is kept in the shared sales state for the next integration layer.</span></div></div></div></section>
 </main>
-<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script><script src="/assets/trb-pay.js"></script>
 <script>
 const SUPABASE_URL='https://njhohxhtqkktktngjflb.supabase.co';
 const SUPABASE_KEY='sb_publishable_KqlXsF07Jgj-dS8P382reQ_-ShRBI7O';
@@ -42,7 +42,7 @@ async function render(){
  $('stats').innerHTML=[['New leads',state.leads.filter(x=>x.stage==='New').length],['Total leads',state.leads.length],['Open quotes',state.quotes.filter(x=>!['Won','Cancelled'].includes(x.status)).length],['Pending follow-ups',state.followups.filter(x=>x.status==='Pending').length]].map(x=>'<div class="stat"><b>'+x[1]+'</b><span>'+x[0]+'</span></div>').join('');
  $('leadTable').innerHTML=state.leads.length?'<div class="table"><table><tr><th>Name</th><th>Business</th><th>Service</th><th>Source</th><th>Stage</th><th>Created</th><th>Action</th></tr>'+state.leads.map(l=>'<tr><td>'+esc(l.name)+'</td><td>'+esc(l.business_type||'')+'</td><td>'+esc((l.notes||'').split('\n')[0].replace(/^Service:\s*/,''))+'</td><td>'+esc(l.source||'')+'</td><td><span class="pill '+(l.stage==='New'?'new':'')+'">'+esc(l.stage)+'</span></td><td>'+new Date(l.created_at).toLocaleString()+'</td><td><div class="actions"><button class="btn" onclick="qualify(\''+l.id+'\')">Qualify</button><button class="btn" onclick="whats(\''+l.id+'\')">WhatsApp</button></div></td></tr>').join('')+'</table></div>':'<div class="empty">No website leads yet.</div>';
  $('quoteLead').innerHTML=state.leads.map(l=>'<option value="'+esc(l.id)+'">'+esc(l.name)+' — '+esc(l.business_type||'')+'</option>').join('')||'<option value="">No leads yet</option>';
- $('quoteList').innerHTML=state.quotes.length?state.quotes.map(q=>'<div class="quote-card"><b>'+esc(q.package)+'</b> · '+esc(q.status)+' · '+esc(q.amount)+'<div class="small">'+esc(q.scope||'')+'</div><div class="actions" style="margin-top:10px">'+(q.status==='Draft'?'<button class="btn" onclick="markWon(\''+q.id+'\')">Mark Won & Create Invoice</button>':'')+'</div></div>').join(''):'<div class="empty">No quotes created yet.</div>';
+ $('quoteList').innerHTML=state.quotes.length?state.quotes.map(q=>'<div class="quote-card"><b>'+esc(q.package)+'</b> · '+esc(q.status)+' · '+esc(q.amount)+'<div class="small">'+esc(q.scope||'')+'</div><div class="actions" style="margin-top:10px"><button class="btn" onclick="viewQuote(\''+q.id+'\')">View / download quote</button>'+(q.status==='Draft'?'<button class="btn" onclick="markWon(\''+q.id+'\')">Mark Won & Create Invoice</button>':'')+'</div></div>').join(''):'<div class="empty">No quotes created yet.</div>';
  $('followupTable').innerHTML=state.followups.length?'<div class="table"><table><tr><th>Due</th><th>Lead</th><th>Follow-up</th><th>Channel</th><th>Status</th><th>Action</th></tr>'+state.followups.map(f=>{const l=state.leads.find(x=>x.id===f.lead_id)||{};return '<tr><td>'+new Date(f.due_at).toLocaleDateString()+'</td><td>'+esc(l.name||'Unknown')+'</td><td>'+esc(f.title)+'</td><td>'+esc(f.channel)+'</td><td><span class="pill">'+esc(f.status)+'</span></td><td><button class="btn" onclick="sendFollow(\''+f.id+'\')">Open WhatsApp</button></td></tr>'}).join('')+'</table></div>':'<div class="empty">Follow-ups will appear here as enquiries arrive.</div>';
 }
 async function qualify(id){
@@ -54,6 +54,8 @@ function whats(id){
  const n=leadPhone(l);if(!n)return alert('This lead has no WhatsApp phone number recorded.');
  window.open(waUrl(n,'Hello '+(l.name||'')+', this is The Resident Bookkeeper following up on your enquiry.'),'_blank');
 }
+let BIZ=null;async function biz(){if(!BIZ){const r=await sb.rpc('trb_business_card');BIZ=r.data||{}}return BIZ}
+async function viewQuote(id){const q=state.quotes.find(x=>x.id===id);if(!q)return alert('Quote not found.');const l=state.leads.find(x=>x.id===q.lead_id)||{};if(!TRBPay.openQuote(await biz(),q,l))alert('Allow pop-ups to view the quote.')}
 async function markWon(quoteId){
  const {error}=await sb.rpc('complete_sale_from_quote',{p_quote_id:quoteId});
  if(error)return alert('Could not complete the sale: '+error.message);
@@ -104,7 +106,7 @@ $('makeQuote').onclick=async()=>{
 $('copyQuote').onclick=async()=>{
  const q=state.quotes[0];if(!q)return alert('Create a quote first.');
  const l=state.leads.find(x=>x.id===q.lead_id)||{};
- await navigator.clipboard.writeText('Hello '+(l.name||'')+', thank you for speaking with The Resident Bookkeeper.\n\nPackage: '+q.package+'\nScope: '+(q.scope||'')+'\nQuote: '+qMoney(q)+'\n\nPlease let us know if you would like to proceed.');
+ await navigator.clipboard.writeText('Hello '+(l.name||'')+', thank you for speaking with The Resident Bookkeeper.\n\nPackage: '+q.package+'\nScope: '+(q.scope||'')+'\nQuote: '+qMoney(q)+'\nQuote number: '+TRBPay.quoteNumber(q)+'\n\n'+TRBPay.text(await biz(),q.currency)+'\n\nPlease use the quote number as your payment reference, and let us know if you would like to proceed.');
  alert('Quote message copied.');
 };
 $('refresh').onclick=render;
