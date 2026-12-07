@@ -33,6 +33,7 @@ type Extracted = { bank_name?: string; account_name?: string; account_last4?: st
 const noraKey = () => Deno.env.get("NORA_ANTHROPIC_API_KEY") || "";
 const geminiKey = () => Deno.env.get("GEMINI_API_KEY") || Deno.env.get("GOOGLE_API_KEY") || "";
 let freeFlag = "";
+let dbResendKey = "";
 const freeAi = () => !noraKey() && ((Deno.env.get("NORA_FREE_AI_TEST") || freeFlag).toLowerCase() === "on") && !!geminiKey();
 const aiOn = () => !!noraKey() || freeAi();
 const aiName = () => noraKey() ? "Claude" : "Gemini (free test)";
@@ -445,7 +446,7 @@ async function buildPdf(business: any, period: { start: string; end: string }, s
 
 // ---------- Email ----------
 async function sendEmail(to: string, subject: string, html: string) {
-  const key = Deno.env.get("RESEND_API_KEY");
+  const key = Deno.env.get("RESEND_API_KEY") || dbResendKey;
   if (!key) return { sent: false, reason: "No email service connected yet (RESEND_API_KEY missing)." };
   const from = Deno.env.get("TRB_EMAIL_FROM") || "The Resident Bookkeeper <reports@residentbookkeeper.com>";
   const res = await fetch("https://api.resend.com/emails", { method: "POST", headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json" }, body: JSON.stringify({ from, to: [to], subject, html }) });
@@ -698,6 +699,7 @@ Deno.serve(async (req) => {
     const admin = createClient(url, service, { auth: { persistSession: false, autoRefreshToken: false } });
     // Test switch can also live in the database (trb_internal_secrets "nora_free_ai_test" = "on").
     try { const { data: f } = await admin.from("trb_internal_secrets").select("value").eq("name", "nora_free_ai_test").maybeSingle(); freeFlag = String(f?.value || ""); } catch { freeFlag = ""; }
+    try { const { data: rk } = await admin.from("trb_internal_secrets").select("value").eq("name", "resend_api_key").maybeSingle(); dbResendKey = String(rk?.value || ""); } catch { dbResendKey = ""; }
     const token = (req.headers.get("Authorization") || "").replace(/^Bearer\s+/i, "").trim();
     if (!token) return json({ error: "Authentication required." }, 401);
     // Scheduled jobs (pg_cron via pg_net) prove themselves with an internal token kept in a server-only table.
