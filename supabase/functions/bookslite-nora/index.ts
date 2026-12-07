@@ -60,7 +60,7 @@ async function geminiTool(system: string, content: unknown[], tool: { name: stri
     else if ((c?.type === "document" || c?.type === "image") && c.source?.data) parts.push({ inline_data: { mime_type: c.source.media_type, data: c.source.data } });
   }
   parts.push({ text: `Answer ONLY with one JSON object (no markdown) that matches this JSON schema for "${tool.name}" (${tool.description}):\n${JSON.stringify(tool.input_schema)}` });
-  const models = [Deno.env.get("NORA_GEMINI_MODEL") || "gemini-flash-latest", "gemini-flash-lite-latest", "gemini-flash-latest"];
+  const models = [Deno.env.get("NORA_GEMINI_MODEL") || "gemini-flash-latest", "gemini-flash-lite-latest", "gemini-3.5-flash-lite", "gemini-flash-latest"];
   let last = "";
   for (const model of models) {
     const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
@@ -626,6 +626,11 @@ async function processUpload(admin: SupabaseClient, uploadId: string) {
     return { status: "review", report_id: report.id, notes };
   } catch (e) {
     const msg = e instanceof Error ? e.message : "Processing failed.";
+    // The free AI tier is sometimes busy: leave the statement in the queue and try again on the next sweep (up to 3 attempts).
+    if (/Gemini error (429|500|503)|high demand|unreachable/i.test(msg) && (up.attempts || 0) + 1 < 3) {
+      await setUp({ status: "uploaded", error_message: null, nora_notes: "The AI was busy; Nora will try again in about 10 minutes." });
+      return { status: "retrying", error: msg };
+    }
     await setUp({ status: "failed", error_message: msg });
     await admin.from("books_lite_review_items").insert({ business_id: up.business_id, review_type: "other", severity: "high", title: "Nora could not process a statement", explanation: `${up.file_name}: ${msg}`, suggested_action: "Check the file, then ask Nora to reprocess it." });
     await audit(admin, up.business_id, "statement_failed", "statement", uploadId, null, msg);
