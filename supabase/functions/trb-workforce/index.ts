@@ -796,13 +796,23 @@ async function naniInbox(admin: SupabaseClient, owner: string, prof: any) {
   // Mark TRB's own copies so they stop showing as unread.
   const own = (rows || []).filter((m: any) => !todo.includes(m));
   if (own.length) await admin.from("trb_inbox").update({ status: "read", ai_summary: "TRB's own copy (no reply needed)." }).in("id", own.map((m: any) => m.id));
+  // Claim the rows so two runs never read the same email twice.
+  const { data: claimed } = todo.length ? await admin.from("trb_inbox").update({ ai_summary: "Nani is reading this…" }).in("id", todo.map((m: any) => m.id)).is("ai_summary", null).select("id") : { data: [] as any[] };
+  const claimedIds = new Set((claimed || []).map((x: any) => x.id));
+  todo.splice(0, todo.length, ...todo.filter((m: any) => claimedIds.has(m.id)));
   if (!todo.length) { await log(admin, owner, "nani", "inbox", "skipped", "No new emails to read."); return "No new emails to read."; }
   const { data: emps } = await admin.from("employees").select("name,work_email,email,role").eq("status", "Active");
   const team = (emps || []).map((e: any) => ({ name: e.name, role: e.role, emails: [e.work_email, e.email].filter(Boolean).map((x: string) => x.toLowerCase()) }));
   const free = useGemini();
   const out: { from: string; subject: string; summary: string; urgency: string; reply: string; approval?: string }[] = [];
+  const { data: ours } = await admin.from("trb_inbox").select("subject,received_at,text_body,to_email").eq("owner_id", owner).ilike("from_email", "info@residentbookkeeper.com").gte("received_at", since).limit(500);
+  const core = (x: unknown) => String(x || "").replace(/^\s*((re|fw|fwd)\s*:\s*)+/i, "").replace(/\s*-\s*Kemi's Kitchen\s*$/i, "").trim().toLowerCase();
   for (const m of todo) {
     const from = String(m.from_email || "").toLowerCase();
+    const c = core(m.subject);
+    const first = String(m.from_name || "").replace(/\|.*$/, "").trim().split(/\s+/)[0].toLowerCase();
+    const answered = c.length > 3 && (ours || []).some((o: any) => String(o.received_at) > String(m.received_at) && core(o.subject).includes(c) && !/passed it to Nancy and she will get back to you/i.test(String(o.text_body || "")) && (!first || String(o.text_body || "").toLowerCase().includes(first) || String(o.to_email || "").toLowerCase() === from));
+    if (answered) { await admin.from("trb_inbox").update({ status: "done", ai_summary: "Already answered by Nani (see the reply that followed)." }).eq("id", m.id); continue; }
     const member = team.find((t: any) => t.emails.includes(from));
     const who = member ? `${member.name} (TRB team: ${member.role || "bookkeeper"})` : m.client_id ? "a TRB client" : m.lead_id ? "a sales lead" : "someone outside TRB";
     const realClient = !!m.client_id;
@@ -811,18 +821,24 @@ async function naniInbox(admin: SupabaseClient, owner: string, prof: any) {
       r = { summary: `Client email: "${m.subject}". Not read by AI (free AI tier is not used for client emails). Please open it.`, needs_reply: true, urgency: "high", reply: "" };
     } else {
       try {
-        r = await aiTool(`You are Nani, executive assistant to Nancy Bello, founder of The Resident Bookkeeper (TRB), a remote bookkeeping company in Abuja.
+        r = await aiTool(`You are Nani, executive assistant to Nancy Bello, founder of The Resident Bookkeeper (TRB), a remote bookkeeping company in Abuja. Today is ${today()}.
 Read one email that arrived in the TRB inbox and help Nancy deal with it. Be accurate and never invent facts, figures, dates or promises.
-- summary: 1-2 plain sentences on what the sender wants.
-- needs_reply: false only for thank-you notes, newsletters, automated mail or anything already settled.
-- urgency: high (client/team blocked, money, deadlines), normal, or low.
-- reply: a short, warm, professional reply Nancy can send as-is or edit, in Nancy's voice ("I"), signed "Nancy". Address the sender by first name.
-  If the sender is a TRB team member stuck on the portal, tell them clearly what to do, and say Nancy will review the work.
-  If you need information only Nancy has (a decision, a figure, a date), write [NANCY: ...] where she must fill it in.
-  Leave reply empty if no reply is needed.`,
+Facts you can rely on:
+- TRB's bookkeepers (Emmanuel, Temidayo, Ganiyat, Amarisa) are training on PRACTICE clients such as "Kemi's Kitchen Ltd". Kemi is a fictional practice client: questions for Kemi go through "Ask the client for documents" in their workspace, where Nani answers as Kemi.
+- To send a report for review in the workspace: open the report, choose the files (they upload straight away), then click "Submit to Nancy for review". The Submit button stays grey until at least one file is attached. This was improved on 7 December 2026.
+- Firmbook is TRB's own accounting app (built by Nancy). Problems with it come to Nancy; never tell anyone to contact a Firmbook help desk.
+- Never suggest clearing the browser cache, IT tickets or outside support. If something is broken, say Nancy is looking into it.
+- Events with a date that has already passed (a call, a deadline) must not be confirmed as upcoming.
+Output:
+- summary: 1-2 plain sentences on what the sender wants, and whether it is still open.
+- needs_reply: false for thank-you notes, newsletters, automated mail, or anything already settled or out of date.
+- urgency: high (team or client blocked, money, deadlines), normal, or low.
+- reply: a short, warm, professional email from Nani on Nancy's behalf (e.g. "Nancy has asked me to..."). Address the sender by first name. Do not add a sign-off or signature: it is added automatically.
+  Where only Nancy can supply a fact or decision, write [NANCY: what to fill in]. Leave reply empty if no reply is needed.`,
           JSON.stringify({ from_name: m.from_name, from_email: m.from_email, sender_is: who, subject: m.subject, received: m.received_at, attachments: m.attachment_names || [], body: String(m.text_body || m.snippet || "").slice(0, 6000) }),
           { name: "triage", description: "Email triage for Nancy", input_schema: { type: "object", required: ["summary", "needs_reply", "urgency", "reply"], properties: { summary: { type: "string" }, needs_reply: { type: "boolean" }, urgency: { type: "string", enum: ["high", "normal", "low"] }, reply: { type: "string" } } } }, 2500);
       } catch (e) {
+        await admin.from("trb_inbox").update({ ai_summary: null }).eq("id", m.id);
         if (e instanceof NeedsKey) throw e;
         continue; // try again on the next run
       }
@@ -832,7 +848,7 @@ Read one email that arrived in the TRB inbox and help Nancy deal with it. Be acc
     if (r.needs_reply && String(r.reply || "").trim()) {
       const subject = /^re:/i.test(String(m.subject || "")) ? String(m.subject) : `Re: ${m.subject || "your email"}`;
       const { data: ap } = await admin.from("trb_approvals").insert({ owner_id: owner, employee_id: "nani", kind: "other", title: `Reply to ${m.from_name || m.from_email}: ${String(m.subject || "").slice(0, 80)}`, body: String(r.reply).trim(),
-        payload: { type: "email_reply", sign_as: "nancy", channel: "email", email: m.from_email, subject, inbox_id: m.id, reply_to_id: m.id, reason: summary, urgency: r.urgency, from_name: m.from_name }, status: "pending" }).select("id").single();
+        payload: { type: "email_reply", channel: "email", email: m.from_email, subject, inbox_id: m.id, reply_to_id: m.id, reason: summary, urgency: r.urgency, from_name: m.from_name }, status: "pending" }).select("id").single();
       approvalId = ap?.id;
     }
     await admin.from("trb_inbox").update({ ai_summary: `${r.urgency === "high" ? "URGENT: " : ""}${summary}${approvalId ? " · Reply drafted in Approvals." : r.needs_reply ? " · Needs your reply." : " · No reply needed."}`, status: r.needs_reply ? "new" : "read", priority: r.urgency === "high" ? "high" : m.priority }).eq("id", m.id);
@@ -845,7 +861,7 @@ Read one email that arrived in the TRB inbox and help Nancy deal with it. Be acc
     if (key && to) {
       const esc = (x: string) => String(x).replace(/[&<>]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" }[c] as string));
       const items = needing.map((o) => `<div style="border:1px solid #E7DCC8;border-radius:10px;padding:12px 14px;margin:12px 0"><div style="font-size:12px;color:#6B635B">${o.urgency === "high" ? '<b style="color:#B8112B">URGENT · </b>' : ""}${esc(o.from)}</div><div style="font-weight:700;margin:4px 0">${esc(o.subject || "")}</div><div>${esc(o.summary)}</div>${o.reply ? `<div style="margin-top:10px;font-size:12px;color:#9A7426;letter-spacing:.06em">SUGGESTED REPLY</div><div style="background:#FAF6EE;padding:10px 12px;border-radius:8px;white-space:pre-wrap">${esc(o.reply)}</div>` : ""}</div>`).join("");
-      const html = `<div style="font-family:Arial,sans-serif;max-width:620px;margin:auto;color:#14110E"><div style="border-top:6px solid #B8112B;padding:16px 0 4px"><b style="color:#A67C1E;letter-spacing:.12em;font-size:12px">THE RESIDENT BOOKKEEPER · NANI</b></div><p>Hello Nancy, ${needing.length} email${needing.length > 1 ? "s" : ""} need${needing.length > 1 ? "" : "s"} you. I've drafted replies; approve and send them from <a href="${SITE}/platform#approvals">Approvals in the portal</a>, or edit them first.</p>${items}<p>Nani</p></div>`;
+      const html = `<div style="font-family:Arial,sans-serif;max-width:620px;margin:auto;color:#14110E"><div style="border-top:6px solid #B8112B;padding:16px 0 4px"><b style="color:#A67C1E;letter-spacing:.12em;font-size:12px">THE RESIDENT BOOKKEEPER · NANI</b></div><p>Hello Nancy, ${needing.length} email${needing.length > 1 ? "s" : ""} need${needing.length > 1 ? "" : "s"} you. I've drafted a reply to each; approve and send them from <a href="${SITE}/platform#approvals">Approvals in the portal</a>, or edit them first.</p>${items}<p>Nani</p></div>`;
       const text = `Hello Nancy, ${needing.length} email(s) need you. Replies are drafted in Approvals: ${SITE}/platform#approvals\n\n` + needing.map((o) => `${o.urgency === "high" ? "URGENT · " : ""}${o.from}\n${o.subject}\n${o.summary}${o.reply ? "\nSuggested reply:\n" + o.reply : ""}`).join("\n\n---\n\n");
       try { await sendEmail(admin, { to, subject: `Nani: ${needing.length} email${needing.length > 1 ? "s" : ""} need${needing.length > 1 ? "" : "s"} your reply`, text, html, employee_id: "nani" }); note = ` Emailed you the list (${to}).`; } catch (e) { note = ` Could not email you: ${(e as Error).message}`; }
     }
