@@ -811,7 +811,18 @@ async function naniInbox(admin: SupabaseClient, owner: string, prof: any) {
     const from = String(m.from_email || "").toLowerCase();
     const c = core(m.subject);
     const first = String(m.from_name || "").replace(/\|.*$/, "").trim().split(/\s+/)[0].toLowerCase();
-    const answered = c.length > 3 && (ours || []).some((o: any) => String(o.received_at) > String(m.received_at) && core(o.subject).includes(c) && !/passed it to Nancy and she will get back to you/i.test(String(o.text_body || "")) && (!first || String(o.text_body || "").toLowerCase().includes(first) || String(o.to_email || "").toLowerCase() === from));
+    const words = (x: string) => new Set((x.toLowerCase().match(/[a-z0-9₦,]{4,}/g) || []).map((w) => w.replace(/,/g, "")).filter((w) => !["hello", "kindly", "regards", "best", "thanks", "thank", "resident", "bookkeeper", "nancy", "kemi's", "kitchen", "please"].includes(w)));
+    const mine2 = words(`${m.subject} ${String(m.text_body || "").slice(0, 400)}`);
+    const answered = (ours || []).some((o: any) => {
+      if (String(o.received_at) <= String(m.received_at)) return false;
+      const body = String(o.text_body || "").toLowerCase();
+      if (/passed it to nancy and she will get back to you/i.test(body)) return false;
+      if (!(String(o.to_email || "").toLowerCase() === from || (first && body.includes(first)))) return false;
+      if (c.length > 3 && core(o.subject).includes(c)) return true;
+      const theirs = words(String(o.subject || ""));
+      let hit = 0; for (const w of theirs) if (mine2.has(w)) hit++;
+      return hit >= 2;
+    });
     if (answered) { await admin.from("trb_inbox").update({ status: "done", ai_summary: "Already answered by Nani (see the reply that followed)." }).eq("id", m.id); continue; }
     const member = team.find((t: any) => t.emails.includes(from));
     const who = member ? `${member.name} (TRB team: ${member.role || "bookkeeper"})` : m.client_id ? "a TRB client" : m.lead_id ? "a sales lead" : "someone outside TRB";
@@ -828,10 +839,10 @@ Facts you can rely on:
 - To send a report for review in the workspace: open the report, choose the files (they upload straight away), then click "Submit to Nancy for review". The Submit button stays grey until at least one file is attached. This was improved on 7 December 2026.
 - Firmbook is TRB's own accounting app (built by Nancy). Problems with it come to Nancy; never tell anyone to contact a Firmbook help desk.
 - Never suggest clearing the browser cache, IT tickets or outside support. If something is broken, say Nancy is looking into it.
-- Events with a date that has already passed (a call, a deadline) must not be confirmed as upcoming.
+- A call or meeting whose date has passed must not be confirmed as upcoming. But submitted work, a job application, a question or a problem report stays OPEN until someone replies, however old it is: draft a reply.
 Output:
 - summary: 1-2 plain sentences on what the sender wants, and whether it is still open.
-- needs_reply: false for thank-you notes, newsletters, automated mail, or anything already settled or out of date.
+- needs_reply: false only for thank-you notes, newsletters, automated mail, a confirmation of a past call, or a message that says to disregard something.
 - urgency: high (team or client blocked, money, deadlines), normal, or low.
 - reply: a short, warm, professional email from Nani on Nancy's behalf (e.g. "Nancy has asked me to..."). Address the sender by first name. Do not add a sign-off or signature: it is added automatically.
   Where only Nancy can supply a fact or decision, write [NANCY: what to fill in]. Leave reply empty if no reply is needed.`,
