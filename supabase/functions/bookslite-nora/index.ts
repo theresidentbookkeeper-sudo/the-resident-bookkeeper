@@ -32,7 +32,8 @@ type Extracted = { bank_name?: string; account_name?: string; account_last4?: st
 // Google's free tier must not receive confidential client statements, so turn the test switch off before real clients use Books Lite.
 const noraKey = () => Deno.env.get("NORA_ANTHROPIC_API_KEY") || "";
 const geminiKey = () => Deno.env.get("GEMINI_API_KEY") || Deno.env.get("GOOGLE_API_KEY") || "";
-const freeAi = () => !noraKey() && (Deno.env.get("NORA_FREE_AI_TEST") || "").toLowerCase() === "on" && !!geminiKey();
+let freeFlag = "";
+const freeAi = () => !noraKey() && ((Deno.env.get("NORA_FREE_AI_TEST") || freeFlag).toLowerCase() === "on") && !!geminiKey();
 const aiOn = () => !!noraKey() || freeAi();
 const aiName = () => noraKey() ? "Claude" : "Gemini (free test)";
 async function claudeTool(system: string, content: unknown[], tool: { name: string; description: string; input_schema: unknown }, maxTokens = 12000) {
@@ -690,6 +691,8 @@ Deno.serve(async (req) => {
     const url = Deno.env.get("SUPABASE_URL")!, anon = Deno.env.get("SUPABASE_ANON_KEY") || Deno.env.get("SUPABASE_PUBLISHABLE_KEY")!;
     const service = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") || Deno.env.get("SUPABASE_SECRET_KEY")!;
     const admin = createClient(url, service, { auth: { persistSession: false, autoRefreshToken: false } });
+    // Test switch can also live in the database (trb_internal_secrets "nora_free_ai_test" = "on").
+    try { const { data: f } = await admin.from("trb_internal_secrets").select("value").eq("name", "nora_free_ai_test").maybeSingle(); freeFlag = String(f?.value || ""); } catch { freeFlag = ""; }
     const token = (req.headers.get("Authorization") || "").replace(/^Bearer\s+/i, "").trim();
     if (!token) return json({ error: "Authentication required." }, 401);
     // Scheduled jobs (pg_cron via pg_net) prove themselves with an internal token kept in a server-only table.
