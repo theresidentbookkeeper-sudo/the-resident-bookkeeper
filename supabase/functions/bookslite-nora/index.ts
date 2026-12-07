@@ -586,7 +586,7 @@ async function processUpload(admin: SupabaseClient, uploadId: string) {
       const alwaysReview = ["owner_contribution", "owner_draw", "loan"].includes(ttype);
       return {
         business_id: business.id, bank_account_id: up.bank_account_id, statement_id: uploadId, transaction_date: t.date, description: t.description, reference: t.reference || null,
-        debit: t.debit, credit: t.credit, amount: r2(t.credit - t.debit), currency_code: ex.currency || business.currency_code || "NGN",
+        debit: t.debit, credit: t.credit, currency_code: ex.currency || business.currency_code || "NGN",
         category_code: c, suggested_category_code: c, category_confidence: conf,
         categorisation_status: conf < REVIEW_BELOW ? "needs_review" : "auto_approved", transaction_type: ttype, source_hash: t.hash, _reason: cat[i].reason, _always: alwaysReview,
       };
