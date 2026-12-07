@@ -149,17 +149,34 @@ async function zaraHiring(admin: SupabaseClient, owner: string, known: string[])
     "site:indeed.com OR site:uk.indeed.com OR site:ca.indeed.com part-time bookkeeper small business",
     "site:seek.com.au OR site:reed.co.uk part-time bookkeeper small business",
   ];
+  // Places where people ask to HIRE bookkeeping help (rotated, 4 a day, to stay inside the free search quota).
+  const requestQueries = [
+    "\"looking for a bookkeeper\" small business 2026",
+    "\"need a bookkeeper\" OR \"recommend a bookkeeper\" small business owner",
+    "site:freelancer.com/projects bookkeeping OR \"bank reconciliation\" OR quickbooks",
+    "site:peopleperhour.com/freelance-jobs bookkeeping OR bookkeeper",
+    "site:guru.com/d/jobs bookkeeping OR bookkeeper",
+    "site:fiverr.com/community bookkeeper OR bookkeeping \"looking for\"",
+    "site:facebook.com/groups \"need a bookkeeper\" OR \"looking for a bookkeeper\" OR \"recommend an accountant\"",
+    "site:x.com OR site:twitter.com \"need a bookkeeper\" OR \"looking for a bookkeeper\"",
+    "site:nairaland.com \"need an accountant\" OR \"need a bookkeeper\" OR \"accountant for my business\"",
+    "site:quora.com \"looking for a bookkeeper\" OR \"hire a bookkeeper\" small business",
+    "site:craigslist.org bookkeeper gig OR \"bookkeeping help\" small business",
+    "site:jiji.ng bookkeeper OR accountant wanted",
+  ];
+  const dayNo = Math.floor(Date.now() / 864e5);
+  for (let i = 0; i < 4; i++) queries.push(requestQueries[(dayNo * 4 + i) % requestQueries.length]);
   const batches = await Promise.all(queries.map((q) => tavilySearch(q, "basic", "month").catch(() => [])));
-  const evidence = batches.flat().filter((r: any) => r?.url && !seen.has(r.url)).slice(0, 30).map((r: any) => ({ title: r.title, url: r.url, content: String(r.content || "").slice(0, 900), published_date: r.published_date || null }));
+  const evidence = batches.flat().filter((r: any) => r?.url && !seen.has(r.url) && !/\/(q-|jobs\.html|search|freelance-jobs\/?$)/i.test(r.url)).slice(0, 40).map((r: any) => ({ title: r.title, url: r.url, content: String(r.content || "").slice(0, 900), published_date: r.published_date || null }));
   if (!evidence.length) return [];
   const system = `You are Zara, Research & Business Development Manager at The Resident Bookkeeper (TRB), a remote bookkeeping firm. Today is ${today()}. Use ONLY the supplied search evidence; never invent companies, people, emails or links.`;
-  const prompt = `From these search results, pick up to 6 RECENT job posts where a small or mid-sized business (or an Upwork client) is looking for a bookkeeper, accounts assistant, accounts officer or part-time/freelance bookkeeping help. Skip recruitment agencies hiring for someone else, large corporates, banks, government bodies, and senior roles (CFO, finance director, finance manager). Skip anything clearly older than 60 days. Skip these known businesses: ${known.slice(0, 150).join("; ") || "none"}.
-Reply with ONE fenced json block: {"hiring":[{"name":"company name, or 'Upwork client' if not named","platform":"LinkedIn | Upwork | Indeed | Jobberman | MyJobMag | Seek | Reed | Other","country":"","business_type":"","role":"job title as posted","job_url":"URL copied exactly from the results","company_website":"only if shown","public_email":"only if shown in the post","summary":"what they need: tasks, hours, software, start date, budget if shown"}]}
+  const prompt = `From these search results, pick up to 8 RECENT posts where a small or mid-sized business, a freelance-platform client (Upwork, Freelancer, PeoplePerHour, Guru, Fiverr), or a business owner in a group, forum or social post is looking for a bookkeeper, accounts assistant, accounts officer or part-time/freelance bookkeeping help. Only real requests to hire someone: skip articles, adverts, directories and people offering their own bookkeeping services. Skip recruitment agencies hiring for someone else, large corporates, banks, government bodies, and senior roles (CFO, finance director, finance manager). Skip anything clearly older than 60 days. Skip these known businesses: ${known.slice(0, 150).join("; ") || "none"}.
+Reply with ONE fenced json block: {"hiring":[{"name":"company name, or 'Upwork client' if not named","platform":"LinkedIn | Upwork | Indeed | Jobberman | MyJobMag | Seek | Reed | Freelancer | PeoplePerHour | Guru | Fiverr | Facebook | X | Nairaland | Quora | Craigslist | Jiji | Google | Other","country":"","business_type":"","role":"job title as posted","job_url":"the URL of that exact post, copied exactly from the results (never a search or listing page)","company_website":"only if shown","public_email":"only if shown in the post","summary":"what they need: tasks, hours, software, start date, budget if shown"}]}
 SEARCH RESULTS:\n${JSON.stringify(evidence)}`;
   const out = await aiJson(system, prompt);
   const allowed = new Set(evidence.map((e: any) => e.url));
   const added: any[] = [];
-  for (const h of (out.hiring || []).slice(0, 6)) {
+  for (const h of (out.hiring || []).slice(0, 8)) {
     const url = String(h.job_url || "").trim();
     if (!allowed.has(url) || seen.has(url)) continue;
     const platform = String(h.platform || "Other").slice(0, 30);
@@ -566,7 +583,7 @@ ${PRICES}${focus ? `\nInstruction from Nancy: ${focus}` : ""}`;
       if (m.channel === "platform_reply") m.reason = `Post this as a reply from your own account on the original post: ${String(l.notes || "").match(/https?:\/\/\S+/)?.[0] || ""}`;
       else if (upwork) m.reason = `Submit this as a proposal on Upwork from your account: ${String(l.notes || "").match(/https?:\/\/\S+/)?.[0] || ""}`;
       else if (!l.email && !l.phone) m.reason = `${m.reason ? m.reason + " " : ""}No public email or phone yet: send via ${ig ? "Instagram DM" : fbk ? "their Facebook page" : "their website contact form or LinkedIn"}.`;
-      const { data: ap } = await admin.from("trb_approvals").insert({ owner_id: owner, employee_id: "maya", kind: "outreach_message", title: `${m.channel} to ${l.name}`, body: m.message, payload: { lead_id: l.id, lead_name: l.name, channel: m.channel, subject: m.subject || null, phone: l.phone, email: l.email, reason: m.reason || null } }).select("id").single();
+      const { data: ap } = await admin.from("trb_approvals").insert({ owner_id: owner, employee_id: "maya", kind: "outreach_message", title: `${m.channel} to ${l.name}`, body: m.message, payload: { lead_id: l.id, lead_name: l.name, channel: m.channel, subject: m.subject || null, phone: l.phone, email: l.email, reason: m.reason || null, post_url: leadPostUrl(l.notes) } }).select("id").single();
       done.push({ lead: l.name, approval_id: ap?.id });
     } catch (e) { if (e instanceof NeedsKey) throw e; done.push({ lead: l.name, error: (e as Error).message }); }
   }
@@ -645,6 +662,16 @@ async function ada(admin: SupabaseClient, owner: string, focus = "") {
 }
 
 // ---------- Nani: the 7am brief ----------
+// The exact post/job/profile where we found a lead, so Nancy can open it and paste the message.
+function leadPostUrl(notes: unknown): string | null {
+  const t = String(notes || "");
+  for (const label of ["Job post", "Post", "Request", "Gig", "Found at", "Profile", "Source"]) {
+    const m = t.match(new RegExp(label + "\\s*:\\s*(https?:\\/\\/[^\\s|]+)", "i"));
+    if (m) return m[1].replace(/[),.;]+$/, "");
+  }
+  const any = t.match(/https?:\/\/[^\s|]+/);
+  return any ? any[0].replace(/[),.;]+$/, "") : null;
+}
 async function nani(admin: SupabaseClient, owner: string, prof: any) {
   const since = new Date(Date.now() - 24 * 3600e3).toISOString();
   const monthStart = today().slice(0, 7) + "-01";
@@ -669,6 +696,8 @@ async function nani(admin: SupabaseClient, owner: string, prof: any) {
   const failed = work.filter((w: any) => w.status === "failed");
   const needs: string[] = [];
   if (approvals.length) needs.push(`${approvals.length} item(s) waiting for your approval (${approvals.filter((a: any) => a.kind === "social_post").length} post, ${approvals.filter((a: any) => a.kind === "outreach_message").length} messages).`);
+  const emailReplies = approvals.filter((x: any) => x.kind === "other" && /^Reply to /.test(String(x.title || "")));
+  if (emailReplies.length) needs.push(`${emailReplies.length} email(s) waiting for your reply — Nani has drafted each one in Approvals.`);
   if (blHeld.length) needs.push(`${blHeld.length} Books Lite statement(s) held or failed — open Books Lite.`);
   if (reviewed.length) needs.push(`${reviewed.length} client report(s) reviewed and ready to finalise.`);
   if (clientNotes.length) needs.push(`${clientNotes.length} client note(s) waiting for a reply.`);
@@ -754,6 +783,78 @@ async function instructions(admin: SupabaseClient, owner: string, prof: any) {
   return out.join(" ") || "No pending instructions.";
 }
 
+// ---------- Nani: read every new email, summarise it and draft a reply for Nancy's approval ----------
+// Runs every 30 minutes. Skips newsletters, security codes and TRB's own copies. Drafts go to Approvals
+// ("Approve & send email"); nothing is sent without Nancy. On the free Gemini tier, real client emails are
+// not sent to the model: they are flagged for Nancy to read herself.
+async function naniInbox(admin: SupabaseClient, owner: string, prof: any) {
+  const since = new Date(Date.now() - 21 * 864e5).toISOString();
+  const { data: rows } = await admin.from("trb_inbox").select("*").eq("owner_id", owner).eq("status", "new").is("ai_summary", null)
+    .or("direction.is.null,direction.eq.in").not("category", "in", "(notification,security)").gte("received_at", since).order("received_at").limit(12);
+  const mine = /@residentbookkeeper\.com$/i;
+  const todo = (rows || []).filter((m: any) => !/^info@residentbookkeeper\.com$/i.test(String(m.from_email || "")) && !/^(Your TRB brief|Nani:|Copy for your records)/i.test(String(m.subject || "")));
+  // Mark TRB's own copies so they stop showing as unread.
+  const own = (rows || []).filter((m: any) => !todo.includes(m));
+  if (own.length) await admin.from("trb_inbox").update({ status: "read", ai_summary: "TRB's own copy (no reply needed)." }).in("id", own.map((m: any) => m.id));
+  if (!todo.length) { await log(admin, owner, "nani", "inbox", "skipped", "No new emails to read."); return "No new emails to read."; }
+  const { data: emps } = await admin.from("employees").select("name,work_email,email,role").eq("status", "Active");
+  const team = (emps || []).map((e: any) => ({ name: e.name, role: e.role, emails: [e.work_email, e.email].filter(Boolean).map((x: string) => x.toLowerCase()) }));
+  const free = useGemini();
+  const out: { from: string; subject: string; summary: string; urgency: string; reply: string; approval?: string }[] = [];
+  for (const m of todo) {
+    const from = String(m.from_email || "").toLowerCase();
+    const member = team.find((t: any) => t.emails.includes(from));
+    const who = member ? `${member.name} (TRB team: ${member.role || "bookkeeper"})` : m.client_id ? "a TRB client" : m.lead_id ? "a sales lead" : "someone outside TRB";
+    const realClient = !!m.client_id;
+    let r: any;
+    if (free && realClient) {
+      r = { summary: `Client email: "${m.subject}". Not read by AI (free AI tier is not used for client emails). Please open it.`, needs_reply: true, urgency: "high", reply: "" };
+    } else {
+      try {
+        r = await aiTool(`You are Nani, executive assistant to Nancy Bello, founder of The Resident Bookkeeper (TRB), a remote bookkeeping company in Abuja.
+Read one email that arrived in the TRB inbox and help Nancy deal with it. Be accurate and never invent facts, figures, dates or promises.
+- summary: 1-2 plain sentences on what the sender wants.
+- needs_reply: false only for thank-you notes, newsletters, automated mail or anything already settled.
+- urgency: high (client/team blocked, money, deadlines), normal, or low.
+- reply: a short, warm, professional reply Nancy can send as-is or edit, in Nancy's voice ("I"), signed "Nancy". Address the sender by first name.
+  If the sender is a TRB team member stuck on the portal, tell them clearly what to do, and say Nancy will review the work.
+  If you need information only Nancy has (a decision, a figure, a date), write [NANCY: ...] where she must fill it in.
+  Leave reply empty if no reply is needed.`,
+          JSON.stringify({ from_name: m.from_name, from_email: m.from_email, sender_is: who, subject: m.subject, received: m.received_at, attachments: m.attachment_names || [], body: String(m.text_body || m.snippet || "").slice(0, 6000) }),
+          { name: "triage", description: "Email triage for Nancy", input_schema: { type: "object", required: ["summary", "needs_reply", "urgency", "reply"], properties: { summary: { type: "string" }, needs_reply: { type: "boolean" }, urgency: { type: "string", enum: ["high", "normal", "low"] }, reply: { type: "string" } } } }, 2500);
+      } catch (e) {
+        if (e instanceof NeedsKey) throw e;
+        continue; // try again on the next run
+      }
+    }
+    const summary = String(r.summary || "").slice(0, 900);
+    let approvalId: string | undefined;
+    if (r.needs_reply && String(r.reply || "").trim()) {
+      const subject = /^re:/i.test(String(m.subject || "")) ? String(m.subject) : `Re: ${m.subject || "your email"}`;
+      const { data: ap } = await admin.from("trb_approvals").insert({ owner_id: owner, employee_id: "nani", kind: "other", title: `Reply to ${m.from_name || m.from_email}: ${String(m.subject || "").slice(0, 80)}`, body: String(r.reply).trim(),
+        payload: { type: "email_reply", sign_as: "nancy", channel: "email", email: m.from_email, subject, inbox_id: m.id, reply_to_id: m.id, reason: summary, urgency: r.urgency, from_name: m.from_name }, status: "pending" }).select("id").single();
+      approvalId = ap?.id;
+    }
+    await admin.from("trb_inbox").update({ ai_summary: `${r.urgency === "high" ? "URGENT: " : ""}${summary}${approvalId ? " · Reply drafted in Approvals." : r.needs_reply ? " · Needs your reply." : " · No reply needed."}`, status: r.needs_reply ? "new" : "read", priority: r.urgency === "high" ? "high" : m.priority }).eq("id", m.id);
+    out.push({ from: `${m.from_name || ""} <${m.from_email}>`.trim(), subject: m.subject, summary, urgency: r.urgency, reply: String(r.reply || ""), approval: approvalId });
+  }
+  const needing = out.filter((o) => o.reply || /Needs your reply|Please open/i.test(o.summary));
+  let note = "";
+  if (needing.length) {
+    const key = await resendKey(admin), to = Deno.env.get("TRB_OWNER_EMAIL") || prof?.email;
+    if (key && to) {
+      const esc = (x: string) => String(x).replace(/[&<>]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" }[c] as string));
+      const items = needing.map((o) => `<div style="border:1px solid #E7DCC8;border-radius:10px;padding:12px 14px;margin:12px 0"><div style="font-size:12px;color:#6B635B">${o.urgency === "high" ? '<b style="color:#B8112B">URGENT · </b>' : ""}${esc(o.from)}</div><div style="font-weight:700;margin:4px 0">${esc(o.subject || "")}</div><div>${esc(o.summary)}</div>${o.reply ? `<div style="margin-top:10px;font-size:12px;color:#9A7426;letter-spacing:.06em">SUGGESTED REPLY</div><div style="background:#FAF6EE;padding:10px 12px;border-radius:8px;white-space:pre-wrap">${esc(o.reply)}</div>` : ""}</div>`).join("");
+      const html = `<div style="font-family:Arial,sans-serif;max-width:620px;margin:auto;color:#14110E"><div style="border-top:6px solid #B8112B;padding:16px 0 4px"><b style="color:#A67C1E;letter-spacing:.12em;font-size:12px">THE RESIDENT BOOKKEEPER · NANI</b></div><p>Hello Nancy, ${needing.length} email${needing.length > 1 ? "s" : ""} need${needing.length > 1 ? "" : "s"} you. I've drafted replies; approve and send them from <a href="${SITE}/platform#approvals">Approvals in the portal</a>, or edit them first.</p>${items}<p>Nani</p></div>`;
+      const text = `Hello Nancy, ${needing.length} email(s) need you. Replies are drafted in Approvals: ${SITE}/platform#approvals\n\n` + needing.map((o) => `${o.urgency === "high" ? "URGENT · " : ""}${o.from}\n${o.subject}\n${o.summary}${o.reply ? "\nSuggested reply:\n" + o.reply : ""}`).join("\n\n---\n\n");
+      try { await sendEmail(admin, { to, subject: `Nani: ${needing.length} email${needing.length > 1 ? "s" : ""} need${needing.length > 1 ? "" : "s"} your reply`, text, html, employee_id: "nani" }); note = ` Emailed you the list (${to}).`; } catch (e) { note = ` Could not email you: ${(e as Error).message}`; }
+    }
+  }
+  const s = `Read ${out.length} new email(s); ${out.filter((o) => o.approval).length} reply draft(s) waiting in Approvals.${note}`;
+  await log(admin, owner, "nani", "inbox", "done", s, { items: out.map((o) => ({ from: o.from, subject: o.subject, approval: o.approval })) });
+  return s;
+}
+
 async function autoApprovals(admin: SupabaseClient, owner: string) {
   const cutoff = new Date(Date.now() - 60 * 60e3).toISOString();
   const stale = new Date(Date.now() - 14 * 864e5).toISOString();
@@ -812,6 +913,7 @@ async function runJob(admin: SupabaseClient, job: string) {
     if (job === "nani") return await nani(admin, owner, prof);
     if (job === "instructions") return await instructions(admin, owner, prof);
     if (job === "auto_approvals") return await autoApprovals(admin, owner);
+    if (job === "nani_inbox") return await naniInbox(admin, owner, prof);
     if (job === "morning") { const r = []; for (const j of ["zara", "amara", "maya", "ada", "nani"]) r.push(await runJob(admin, j)); return r.join(" "); }
     return "Unknown job.";
   } catch (e) {
@@ -860,13 +962,14 @@ Deno.serve(async (req) => {
         const approvedEmail = String(p.email || "").trim().toLowerCase();
         if (!approvedEmail || to.toLowerCase() !== approvedEmail) return json({ error: "Recipient must exactly match the reviewed prospect record." }, 403);
       }
-      const text = withEmployeeSignature(String(ap.employee_id || ""), String(body.body || ap.body || "").trim());
+      const asNancy = p.sign_as === "nancy";
+      const text = asNancy ? String(body.body || ap.body || "").trim() : withEmployeeSignature(String(ap.employee_id || ""), String(body.body || ap.body || "").trim());
       const subject = String(body.subject || p.subject || ap.title || "The Resident Bookkeeper").trim();
       const esc = (x: string) => x.replace(/[&<>]/g, (m) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" }[m] as string));
       const html = `<div style="font-family:Arial,sans-serif;font-size:15px;line-height:1.55;color:#14110E;max-width:620px">${esc(text).replace(/\n/g, "<br>")}<p style="margin-top:22px;color:#9A7426;font-size:12px;letter-spacing:.08em">ACCURATE RECORDS · SMARTER DECISIONS · STRONGER BUSINESS<br><a href="${SITE}" style="color:#9A7426">residentbookkeeper.com</a></p></div>`;
       try {
         const who = SENDER[String(ap.employee_id || "")];
-        const from = who ? `${who} | The Resident Bookkeeper <info@residentbookkeeper.com>` : undefined;
+        const from = asNancy ? "Nancy Bello | The Resident Bookkeeper <info@residentbookkeeper.com>" : who ? `${who} | The Resident Bookkeeper <info@residentbookkeeper.com>` : undefined;
         const ccIn = Array.isArray(body.cc) ? body.cc : (Array.isArray(p.cc) ? p.cc : []);
         const cc = ccIn.map((x: unknown) => String(x).trim()).filter((x: string) => /^\S+@\S+\.\S+$/.test(x)).slice(0, 5);
         const attachments = (Array.isArray(body.attachments) ? body.attachments : []).filter((a: any) => a?.filename && a?.content)
@@ -884,6 +987,7 @@ Deno.serve(async (req) => {
             ? "Owner explicitly confirmed this recipient/action in the send dialog and attested to lawful-contact review."
             : ap.note
         }).eq("id", ap.id);
+        if (p.inbox_id) await admin.from("trb_inbox").update({ status: "done" }).eq("id", p.inbox_id);
         await log(admin, ap.owner_id, ap.employee_id || "nani", "email_sent", "done", `Email sent to ${to}${cc.length ? " (cc " + cc.join(", ") + ")" : ""}: "${subject}"${attachments.length ? " with " + attachments.map((a: Attachment) => a.filename).join(", ") : ""}.`, { approval_id: ap.id, resend_id: id });
         return json({ ok: true, id });
       } catch (e) { return json({ error: (e as Error).message }, 502); }
