@@ -26,12 +26,21 @@ const r2 = (n: number) => Math.round((Number(n) || 0) * 100) / 100;
 type Tx = { date: string; description: string; reference?: string; debit: number; credit: number; balance?: number | null };
 type Extracted = { bank_name?: string; account_name?: string; account_last4?: string; currency?: string; period_start?: string; period_end?: string; opening_balance?: number | null; closing_balance?: number | null; transactions: Tx[]; notes?: string };
 
-// ---------- Claude ----------
-// Claude is used only when Nora has her own key (NORA_ANTHROPIC_API_KEY). Without it she stays rules-only.
+// ---------- AI ----------
+// Nora uses Claude when she has her own key (NORA_ANTHROPIC_API_KEY).
+// For TESTING ONLY, with no real client data, she can use the free Gemini tier when NORA_FREE_AI_TEST = "on".
+// Google's free tier must not receive confidential client statements, so turn the test switch off before real clients use Books Lite.
 const noraKey = () => Deno.env.get("NORA_ANTHROPIC_API_KEY") || "";
+const geminiKey = () => Deno.env.get("GEMINI_API_KEY") || Deno.env.get("GOOGLE_API_KEY") || "";
+const freeAi = () => !noraKey() && (Deno.env.get("NORA_FREE_AI_TEST") || "").toLowerCase() === "on" && !!geminiKey();
+const aiOn = () => !!noraKey() || freeAi();
+const aiName = () => noraKey() ? "Claude" : "Gemini (free test)";
 async function claudeTool(system: string, content: unknown[], tool: { name: string; description: string; input_schema: unknown }, maxTokens = 12000) {
+  if (!noraKey()) {
+    if (freeAi()) return await geminiTool(system, content, tool, maxTokens);
+    throw new Error("Nora has no AI key. Set NORA_ANTHROPIC_API_KEY, or NORA_FREE_AI_TEST=on for free testing.");
+  }
   const key = noraKey();
-  if (!key) throw new Error("NORA_ANTHROPIC_API_KEY is not set in Edge Function secrets.");
   const res = await fetch("https://api.anthropic.com/v1/messages", {
     method: "POST",
     headers: { "Content-Type": "application/json", "x-api-key": key, "anthropic-version": "2023-06-01" },
@@ -42,6 +51,34 @@ async function claudeTool(system: string, content: unknown[], tool: { name: stri
   const use = (data.content || []).find((c: any) => c.type === "tool_use");
   if (!use) throw new Error("AI did not return a structured answer.");
   return use.input;
+}
+async function geminiTool(system: string, content: unknown[], tool: { name: string; description: string; input_schema: unknown }, maxTokens = 12000) {
+  const parts: any[] = [];
+  for (const c of content as any[]) {
+    if (c?.type === "text") parts.push({ text: c.text });
+    else if ((c?.type === "document" || c?.type === "image") && c.source?.data) parts.push({ inline_data: { mime_type: c.source.media_type, data: c.source.data } });
+  }
+  parts.push({ text: `Answer ONLY with one JSON object (no markdown) that matches this JSON schema for "${tool.name}" (${tool.description}):\n${JSON.stringify(tool.input_schema)}` });
+  const models = [Deno.env.get("NORA_GEMINI_MODEL") || "gemini-flash-latest", "gemini-flash-lite-latest", "gemini-flash-latest"];
+  let last = "";
+  for (const model of models) {
+    const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "x-goog-api-key": geminiKey() },
+      body: JSON.stringify({ systemInstruction: { parts: [{ text: system }] }, contents: [{ role: "user", parts }], generationConfig: { temperature: 0.1, maxOutputTokens: Math.max(8192, maxTokens), responseMimeType: "application/json" } }),
+      signal: AbortSignal.timeout(110000),
+    }).catch((e) => new Response(JSON.stringify({ error: { message: "unreachable: " + String(e) } }), { status: 503 }));
+    const data = await res.json().catch(() => ({}));
+    if (res.ok) {
+      const text = ((data?.candidates?.[0]?.content?.parts) || []).map((p: any) => p.text || "").join("").trim();
+      const jsonText = text.replace(/^```(?:json)?\s*/i, "").replace(/```\s*$/, "");
+      try { return JSON.parse(jsonText); } catch { last = "Gemini returned text that was not valid JSON."; continue; }
+    }
+    last = `Gemini error ${res.status}: ${data?.error?.message || "unknown"}`;
+    if (![404, 429, 500, 503].includes(res.status)) break;
+    await new Promise((r) => setTimeout(r, 2500));
+  }
+  throw new Error(last);
 }
 const b64 = (buf: Uint8Array) => { let s = ""; for (let i = 0; i < buf.length; i += 0x8000) s += String.fromCharCode(...buf.subarray(i, i + 0x8000)); return btoa(s); };
 
@@ -176,15 +213,15 @@ async function extractStatement(file:Uint8Array,fileName:string,currency:string,
   return all;
  }
  if(["png","jpg","jpeg","webp"].includes(ext)){
-  if(!noraKey())throw new Error("Photos of statements need Nora's AI key. Please upload the PDF, CSV or Excel statement instead.");
+  if(!aiOn())throw new Error("Photos of statements need Nora's AI key. Please upload the PDF, CSV or Excel statement instead.");
   return await extractWithClaude(file,fileName,currency);
  }
  if(ext==="pdf"){
   let lines:string[]=[];try{lines=await pdfLines(file);}catch(_){lines=[];}
   let ex=pdfLinesToExtract(lines,currency);
   // Scanned or unusual PDFs: if the text reader finds nothing, or the running balances do not add up, let Claude read the statement.
-  if(noraKey()&&(ex.transactions.length===0||!balancesChain(ex))){
-   try{const ai=await extractWithClaude(file,fileName,currency);if(ai.transactions.length){ex={...ai,notes:((ai.notes||"")+" Read by Nora's AI because the text reader could not read this PDF cleanly.").trim()};}}catch(e){ex.notes=((ex.notes||"")+" AI reading failed: "+(e instanceof Error?e.message:"error")).trim();}
+  if(aiOn()&&(ex.transactions.length===0||!balancesChain(ex))){
+   try{const ai=await extractWithClaude(file,fileName,currency);if(ai.transactions.length){ex={...ai,notes:((ai.notes||"")+" Read by Nora's AI ("+aiName()+") because the text reader could not read this PDF cleanly.").trim()};}}catch(e){ex.notes=((ex.notes||"")+" AI reading failed: "+(e instanceof Error?e.message:"error")).trim();}
   }
   // Preserve every extracted PDF text line in an Excel workbook, alongside parsed transactions.
   const wb=XLSX.utils.book_new();
@@ -202,7 +239,7 @@ async function extractStatement(file:Uint8Array,fileName:string,currency:string,
   return ex;
  }
  if(ext==="txt"){const rows=new TextDecoder().decode(file).split(/\r?\n/).map(l=>l.split(/\t|,|;/));return gridToExtract(rows,currency);}
- throw new Error("Unsupported file type. Nora supports PDF, CSV, XLS and XLSX"+(noraKey()?", and photos (JPG/PNG).":"."));
+ throw new Error("Unsupported file type. Nora supports PDF, CSV, XLS and XLSX"+(aiOn()?", and photos (JPG/PNG).":"."));
 }
 
 // ---------- Categorisation ----------
@@ -281,7 +318,7 @@ use 95+ only when the description makes it clear; 70-94 when likely; below 70 wh
 
 async function categoriseWithAI(items:{i:number;description:string;reference?:string;debit:number;credit:number}[],coa:any[],business:any){
  const ruled=await categoriseByRules(items,coa,business);
- if(!noraKey())return ruled;
+ if(!aiOn())return ruled;
  const weak=ruled.filter(r=>!r.code||r.confidence<85).map(r=>r.i);
  if(!weak.length)return ruled;
  try{
