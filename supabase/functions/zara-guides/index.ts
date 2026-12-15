@@ -266,7 +266,7 @@ async function runReview(admin: SupabaseClient) {
 
 // Community answers: Zara finds real public questions business owners are asking (Quora, Nairaland, Reddit,
 // LinkedIn, forums) and drafts answers for Nancy to post herself. Nothing is posted automatically.
-// Every forum answer ends with the TRB product that fits the question and all our contacts (Nancy, 22 Nov 2026).
+// Answers are purely helpful with no promotion (Nancy, 16 Dec 2026, after Quora removed answers as spam).
 const ANSWER_PRODUCT: Record<string, string> = {
   books_lite: "If you run a small business, freelance or create content, our TRB Books Lite is the best place to start: simple monthly bookkeeping for ₦100,000 a year (up to 100 transactions a month and 2 accounts).",
   monthly: "If your business has more going on, our monthly bookkeeping plans keep every account reconciled and your records tax-ready all year. Smaller businesses can start with TRB Books Lite.",
@@ -289,9 +289,11 @@ const SHORT_PRODUCT: Record<string, string> = {
   reconciliation: "Monthly bank reconciliation is usually the habit that fixes this.",
   software: "Moving off Excel into proper accounting software usually makes this much easier.",
 };
-const answerClosing = (product: string, platform = "") => /reddit/i.test(platform)
-  ? `Full disclosure: I run a bookkeeping firm, The Resident Bookkeeper (residentbookkeeper.com), with a team of bookkeepers. ${SHORT_PRODUCT[product] || SHORT_PRODUCT.books_lite}`
-  : `${ANSWER_PRODUCT[product] || ANSWER_PRODUCT.books_lite} ${TEAM_LINE}\n\n${CONTACTS}`;
+// 16 Dec 2026: Quora removed our answers as spam. Community answers are now purely helpful: no firm name,
+// no product, no links to our site and no contact details. Nancy's profile and credential do the introducing.
+const answerClosing = (_product: string, _platform = "") => "";
+const PROMO = /resident\s*bookkeeper|\bTRB\b|books\s*lite|residentbookkeeper|whatsapp|instagram|facebook|website:|call or |\+234|my (bookkeeping )?firm|our firm|my team|our team|our bookkeepers|DM me|full disclosure|our guide|our clients/i;
+const stripPromo = (t: string) => t.split(/\n+/).map((para) => (para.match(/[^.!?]+[.!?]+["')]*\s*|[^.!?]+$/g) || [para]).filter((x) => !PROMO.test(x)).join("").trim()).filter(Boolean).join("\n\n");
 
 async function runAnswers(admin: SupabaseClient) {
   const ownerId = await owner(admin);
@@ -309,7 +311,7 @@ async function runAnswers(admin: SupabaseClient) {
   const fresh = hits.filter((h) => !done.has(h.url));
   if (!fresh.length) throw new Error("No new public questions found in search results");
   const allowedQ = new Set(fresh.map((h) => h.url));
-  const answersPrompt = `Today is ${today()}. Below are search results from public sites. Pick up to 4 that are genuine questions from small business owners, freelancers or creators (Nigeria first) about bookkeeping, records, payroll, VAT or tax records, where a helpful answer would still be useful. Skip news articles, adverts and anything that is not a question.\n\nResults:\n${evidenceText(fresh)}\n\nFor each one draft an answer in Nancy's voice (first person): genuinely useful on its own (120-250 words), plain English, British spelling, no hype, no emojis, no em dashes; give the practical steps; never give personalised tax advice or claim TRB files tax; only state a figure if you are sure it is current and say which law it comes from. Disclose naturally that she runs a bookkeeping firm with a team of bookkeepers (never a one-person service). Do NOT write a closing about TRB or any contact details: the system adds one closing line about the TRB product you choose, plus our phone/WhatsApp, Instagram, Facebook and website. Choose "product" as the TRB service that best fits the question: books_lite (small businesses, freelancers, creators, sole traders: the default), monthly (growing businesses with more activity), catch_up (books months behind), clean_up (messy or wrong records), payroll (salaries, PAYE), reconciliation (bank accounts not matching), software (moving from Excel to Zoho, Sage or other software). You may include one link in the body only where it truly helps, choosing from our guides:\n${guideList || "- none yet"}\n\nReturn ONLY JSON: {"items":[{"platform": "Quora", "question": "the question as asked", "question_url": "URL copied exactly from the results", "why": "why this is a good fit", "answer": "the drafted answer", "product": "books_lite | monthly | catch_up | clean_up | payroll | reconciliation | software", "link_used": "url or empty"}]}`;
+  const answersPrompt = `Today is ${today()}. Below are search results from public sites. Pick up to 4 that are genuine questions from small business owners, freelancers or creators (Nigeria first) about bookkeeping, records, payroll, VAT or tax records, where a helpful answer would still be useful. Skip news articles, adverts and anything that is not a question.\n\nResults:\n${evidenceText(fresh)}\n\nFor each one draft an answer in Nancy's voice (first person): genuinely useful on its own (120-250 words), plain English, British spelling, no hype, no emojis, no em dashes; give the practical steps; never give personalised tax advice or claim TRB files tax; only state a figure if you are sure it is current and say which law it comes from. Quora and Reddit delete promotional answers as spam, so the answer must be purely helpful: NEVER mention The Resident Bookkeeper, TRB, Books Lite, her firm, her team, prices, services, contact details or "DM me", and include NO links. Write as an experienced accountant sharing practical know-how; her profile credential introduces her. Choose "product" as the TRB service that best fits the question: books_lite (small businesses, freelancers, creators, sole traders: the default), monthly (growing businesses with more activity), catch_up (books months behind), clean_up (messy or wrong records), payroll (salaries, PAYE), reconciliation (bank accounts not matching), software (moving from Excel to Zoho, Sage or other software). Return ONLY JSON: {"items":[{"platform": "Quora", "question": "the question as asked", "question_url": "URL copied exactly from the results", "why": "why this is a good fit", "answer": "the drafted answer", "product": "books_lite | monthly | catch_up | clean_up | payroll | reconciliation | software", "link_used": "url or empty"}]}`;
   const raw = await gemini(system, answersPrompt, false, 0.5);
   let parsed: any;
   try { parsed = lastJson(raw); } catch { parsed = lastJson(await gemini(system, answersPrompt + "\n\nIMPORTANT: draft at most 3 answers and return only the JSON, complete and valid.", false, 0.4)); }
@@ -319,7 +321,7 @@ async function runAnswers(admin: SupabaseClient) {
     const qurl = String(it.question_url || "").trim();
     const product = ANSWER_PRODUCT[String(it.product || "")] ? String(it.product) : "books_lite";
     const platform = plain(it.platform, 40) || "Web";
-    const answer = plain(it.answer, 3000) + "\n\n" + answerClosing(product, platform + " " + qurl), question = plain(it.question, 300);
+    const answer = stripPromo(plain(it.answer, 3000)), question = plain(it.question, 300);
     if (!allowedQ.has(qurl) || done.has(qurl)) { skipped.push(question + ": bad or repeated link"); continue; }
     if (answer.split(" ").length < 60 || !question) { skipped.push(question + ": answer too short"); continue; }
     if (!(await urlAlive(qurl))) { skipped.push(question + ": question page not reachable"); continue; }
