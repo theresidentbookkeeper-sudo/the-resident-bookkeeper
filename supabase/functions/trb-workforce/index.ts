@@ -528,7 +528,7 @@ Reply with ONE fenced json block exactly in this shape, one entry per slot in th
 }
 
 // ---------- Maya: first messages for new leads ----------
-async function maya(admin: SupabaseClient, owner: string, focus = "") {
+async function maya(admin: SupabaseClient, owner: string, focus = "", redraft = false) {
   const since = new Date(Date.now() - 30 * 864e5).toISOString();
   const [{ data: leads }, { data: pend }, { data: fu }] = await Promise.all([
     admin.from("leads").select("*").eq("owner_id", owner).in("stage", ["New", "Prospect", "Research — approval required"]).gte("created_at", since).order("created_at", { ascending: false }).limit(30),
@@ -537,7 +537,16 @@ async function maya(admin: SupabaseClient, owner: string, focus = "") {
   ]);
   const drafted = new Set((pend || []).map((a: any) => a.payload?.lead_id).filter(Boolean));
   const messaged = new Set((fu || []).filter((f: any) => f.message || f.status === "Sent").map((f: any) => f.lead_id));
-  const todo = (leads || []).filter((l: any) => !drafted.has(l.id) && !messaged.has(l.id)).slice(0, 8);
+  let todo = (leads || []).filter((l: any) => !drafted.has(l.id) && !messaged.has(l.id)).slice(0, 8);
+  // Redraft mode (Nancy, 19 Dec 2026): rewrite pending first messages in the current style, in place, 8 per run.
+  const redraftMap = new Map<string, string>();
+  if (redraft) {
+    const { data: olds } = await admin.from("trb_approvals").select("id,payload").eq("owner_id", owner).eq("employee_id", "maya").eq("kind", "outreach_message").eq("status", "pending").in("payload->>channel", ["email", "whatsapp", "instagram_dm", "linkedin"]).is("payload->>restyled", null).limit(8);
+    for (const o of olds || []) if (o.payload?.lead_id) redraftMap.set(o.payload.lead_id, o.id);
+    const { data: rl } = redraftMap.size ? await admin.from("leads").select("*").in("id", [...redraftMap.keys()]) : { data: [] as any[] };
+    todo = rl || [];
+    for (const o of olds || []) if (!o.payload?.lead_id || !(rl || []).some((l: any) => l.id === o.payload.lead_id)) await admin.from("trb_approvals").update({ payload: { ...o.payload, restyled: "skipped" } }).eq("id", o.id);
+  }
   if (!todo.length) { const s = "No new leads waiting for a first message."; await log(admin, owner, "maya", "first_messages", "skipped", s); return s; }
   const tool = { name: "message", description: "First outreach message for one lead.", input_schema: { type: "object", required: ["channel", "message"], properties: { channel: { type: "string", enum: ["whatsapp", "email", "instagram_dm", "linkedin", "upwork_proposal", "platform_reply"] }, subject: { type: "string" }, message: { type: "string" }, reason: { type: "string" } } } };
   const system = `You are Maya, Sales & Client Acquisition Manager at The Resident Bookkeeper (${SITE}). TRB sells: ${SERVICES}.
@@ -585,7 +594,10 @@ ${PRICES}${focus ? `\nInstruction from Nancy: ${focus}` : ""}`;
       if (m.channel === "platform_reply") m.reason = `Post this as a reply from your own account on the original post: ${String(l.notes || "").match(/https?:\/\/\S+/)?.[0] || ""}`;
       else if (upwork) m.reason = `Submit this as a proposal on Upwork from your account: ${String(l.notes || "").match(/https?:\/\/\S+/)?.[0] || ""}`;
       else if (!l.email && !l.phone) m.reason = `${m.reason ? m.reason + " " : ""}No public email or phone yet: send via ${ig ? "Instagram DM" : fbk ? "their Facebook page" : "their website contact form or LinkedIn"}.`;
-      const { data: ap } = await admin.from("trb_approvals").insert({ owner_id: owner, employee_id: "maya", kind: "outreach_message", title: `${m.channel} to ${l.name}`, body: m.message, payload: { lead_id: l.id, lead_name: l.name, channel: m.channel, subject: m.subject || null, phone: l.phone, email: l.email, reason: m.reason || null, post_url: leadPostUrl(l.notes) } }).select("id").single();
+      const row = { owner_id: owner, employee_id: "maya", kind: "outreach_message", title: `${m.channel} to ${l.name}`, body: m.message, payload: { lead_id: l.id, lead_name: l.name, channel: m.channel, subject: m.subject || null, phone: l.phone, email: l.email, reason: m.reason || null, post_url: leadPostUrl(l.notes), ...(redraft ? { restyled: new Date().toISOString() } : {}) } };
+      const { data: ap } = redraft && redraftMap.get(l.id)
+        ? await admin.from("trb_approvals").update(row).eq("id", redraftMap.get(l.id)!).select("id").single()
+        : await admin.from("trb_approvals").insert(row).select("id").single();
       done.push({ lead: l.name, approval_id: ap?.id });
     } catch (e) { if (e instanceof NeedsKey) throw e; done.push({ lead: l.name, error: (e as Error).message }); }
   }
@@ -932,6 +944,7 @@ async function runJob(admin: SupabaseClient, job: string) {
     if (job === "zara") return await zara(admin, owner);
     if (job === "amara") return await amara(admin, owner);
     if (job === "maya") return await maya(admin, owner);
+    if (job === "maya_redraft") return await maya(admin, owner, "", true);
     if (job === "enrich") {
       const { data: rec } = await admin.from("leads").select("id").eq("owner_id", owner).in("stage", ["New", "Prospect", "Research — approval required"]).is("email", null).is("phone", null).gte("created_at", new Date(Date.now() - 30 * 864e5).toISOString()).order("created_at", { ascending: false }).limit(6);
       const f = await enrichContacts(admin, owner, (rec || []).map((r: any) => r.id));
