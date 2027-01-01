@@ -77,7 +77,7 @@ const PRICES={
  AU:{cur:'AUD',sym:'A$',ess:449,gro:749,pre:1279,cu:299,cl:749}};
 const COUNTRY_NAME={NG:'Nigeria',US:'United States',UK:'United Kingdom',CA:'Canada',AU:'Australia'};
 const TAXLINE={NG:'VAT and WHT schedules',US:'Sales tax report',UK:'VAT-ready records',CA:'GST/HST report',AU:'GST report for your BAS'};
-const ESS=c=>'Up to 150 transactions a month; up to 2 bank or card accounts; categorisation and bank reconciliation; monthly profit and loss and balance sheet; '+TAXLINE[c]+'.';
+const ESS=c=>'Up to 300 transactions a month; up to 4 bank or card accounts; categorisation and bank reconciliation; monthly profit and loss and balance sheet; '+TAXLINE[c]+'.';
 const PKGS=[
  {k:'lite',name:'TRB Books Lite',only:'NG',scope:()=>'Up to 2 business bank accounts and 100 transactions a month. You upload your bank statements each month; transactions categorised, accounts reconciled and reports sent to you. Billed yearly.',hint:'per year'},
  {k:'ess',name:'Essentials',scope:c=>ESS(c),hint:'per month'},
